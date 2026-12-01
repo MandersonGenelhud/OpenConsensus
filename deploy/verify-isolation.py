@@ -31,11 +31,19 @@ def main():
     require(host.get("ReadonlyRootfs") is True,"read-only root filesystem")
     require(not any(v for v in (host.get("PortBindings") or {}).values()),"no published TCP ports")
     base=Path.home()/".openconsensus-vault"
-    expected={str(base/"state"):"/state",str(base/"secrets"):"/secrets",str(base/"channel"):"/channel"}
+    expected = {
+        (str(base / "state"), "/state", True),
+        (str(base / "secrets"), "/secrets", False),
+        (str(base / "channel"), "/channel", True),
+    }
     mounts=data["Mounts"]
-    actual={m["Source"]:m["Destination"] for m in mounts if m.get("Type")=="bind"}
-    require(actual==expected and all(m.get("Type") in ("bind","tmpfs") for m in mounts),"only approved host bind mounts")
-    require(all(not m.get("RW",True) for m in mounts if m["Destination"]=="/secrets"),"read-only secret mount")
+    binds = [m for m in mounts if m.get("Type") == "bind"]
+    actual = {(m["Source"], m["Destination"], m.get("RW")) for m in binds}
+    require(len(binds) == len(expected) and actual == expected,
+            "exact host bind mounts and permissions")
+    require(all(m.get("Type") == "bind" or
+                (m.get("Type") == "tmpfs" and m["Destination"] == "/tmp")
+                for m in mounts), "no extra inspected mounts")
     require(int(host.get("Memory") or 0)>0 and int(host["Memory"])<=256*1024*1024,"memory limit")
     require(0<int(host.get("PidsLimit") or 0)<=64,"process limit")
     cpu_limit=int(host.get("NanoCpus") or 0)

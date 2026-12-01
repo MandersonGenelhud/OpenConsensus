@@ -2,11 +2,15 @@ from contextlib import closing
 import hashlib
 import json
 import secrets
+import socket
+from socketserver import TCPServer
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from cryptography.exceptions import InvalidTag
-from secure_broker import EncryptedStore, ScopedAPI, Denied
+from mcp_bridge import BrokerClient
+from secure_broker import EncryptedStore, ScopedAPI, Denied, handler
 
 class SecurityTests(unittest.TestCase):
     def setUp(self):
@@ -54,6 +58,27 @@ class SecurityTests(unittest.TestCase):
     def test_bad_token(self):
         with self.assertRaises(Denied):
             self.api.call("/agents","Bearer "+"0"*64,{"room":"one"})
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix sockets unavailable")
+    def test_bridge_connects_to_encrypted_broker_over_unix_socket(self):
+        class UnixServer(TCPServer):
+            address_family = socket.AF_UNIX
+
+        path = str(self.path / "broker.sock")
+        with UnixServer(path, handler(self.api)) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                alice = BrokerClient("one", "alice", self.a, socket_path=path)
+                bob = BrokerClient("one", "bob", self.b, socket_path=path)
+                seq = alice.send("bob", "Revisão concluída")["seq"]
+                inbox = bob.inbox()
+                self.assertEqual(inbox["messages"][0]["body"], "Revisão concluída")
+                self.assertEqual(inbox["next_cursor"], seq)
+                self.assertEqual(bob.inbox(after=seq)["messages"], [])
+            finally:
+                server.shutdown()
+                thread.join()
 
 if __name__=="__main__":
     unittest.main()

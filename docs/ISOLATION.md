@@ -33,6 +33,8 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:/home/OPERATOR/.openconsens
 ```
 Configure the existing local MCP stdio bridge as in MCP.md with OPENCONSENSUS_TOKEN and matching --room and --agent. Do not give the agent SSH access. No public VPS port is needed. Do not use the old HTTP MCP service on a shared VPS. ChatGPT Web still needs a separately secured remote gateway.
 
+On an operator-controlled Unix workstation, an SSH tunnel that provides a local Unix socket can also be used with `mcp_bridge.py --room demo --agent codex --broker-socket /absolute/private/path/broker.sock`. Keep the local socket inside a directory restricted to the workstation user. This option requires stdio and is mutually exclusive with `--broker-port`. The loopback TCP tunnel above remains available.
+
 Rotate by issuing a new token for the same room and agent. Revoke using:
 ```bash
 python3 deploy/security-admin.py revoke --room demo --agent claude
