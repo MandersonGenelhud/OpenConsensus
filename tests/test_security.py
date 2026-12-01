@@ -3,14 +3,14 @@ import hashlib
 import json
 import secrets
 import socket
-from socketserver import TCPServer
+import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from mcp_bridge import BrokerClient
-from secure_broker import EncryptedStore, ScopedAPI, Denied, handler
+from secure_broker import EncryptedStore, ScopedAPI, Denied
 
 class SecurityTests(unittest.TestCase):
     def setUp(self):
@@ -53,19 +53,20 @@ class SecurityTests(unittest.TestCase):
         with closing(self.store.db()) as c, c:
             data=c.execute("SELECT body FROM messages").fetchone()[0]
             c.execute("UPDATE messages SET body=?",(data[:-1]+bytes([data[-1]^1]),))
-        with self.assertRaises(InvalidTag):
-            self.store.inbox("one","bob")
+        rows=self.store.inbox("one","bob")
+        self.assertEqual(len(rows),1)
+        self.assertTrue(rows[0]["unreadable"])
+        self.assertIsNone(rows[0]["body"])
+        self.assertEqual(rows[0]["seq"],1)
     def test_bad_token(self):
         with self.assertRaises(Denied):
             self.api.call("/agents","Bearer "+"0"*64,{"room":"one"})
 
-    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix sockets unavailable")
+    @unittest.skipUnless(os.name == "posix" and hasattr(socket, "AF_UNIX"), "POSIX Unix sockets required")
     def test_bridge_connects_to_encrypted_broker_over_unix_socket(self):
-        class UnixServer(TCPServer):
-            address_family = socket.AF_UNIX
-
+        from secure_broker import make_server
         path = str(self.path / "broker.sock")
-        with UnixServer(path, handler(self.api)) as server:
+        with make_server(path, self.api) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:

@@ -4,13 +4,30 @@ umask 077
 [[ "$(id -u)" != 0 ]] || { echo "Dedicated non-root account required"; exit 1; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VAULT="$HOME/.openconsensus-vault"
+SOCK="$VAULT/channel/broker.sock"
+# Optional: OC_TUNNEL_GROUP=<dedicated group> lets a separate tunnel-only account
+# reach the socket (see docs/ISOLATION.md). Unset = owner-only (default).
+TUNNEL_GROUP="${OC_TUNNEL_GROUP:-}"
 command -v podman >/dev/null
 [[ "$(podman info --format '{{.Host.Security.Rootless}}')" == true ]] || { echo "Rootless Podman required"; exit 1; }
-python3 "$ROOT/deploy/security-admin.py" init
+if [[ -n "$TUNNEL_GROUP" ]]; then
+  python3 "$ROOT/deploy/security-admin.py" init --tunnel-group "$TUNNEL_GROUP"
+  SOCKET_MODE=0660
+else
+  python3 "$ROOT/deploy/security-admin.py" init
+  SOCKET_MODE=0600
+fi
 if podman container exists openconsensus-secure; then
   echo "Container exists; inspect before replacement."
   exit 1
 fi
+# Broker limits (optional, operator environment only; defaults in secure_broker.py).
+ENV_ARGS=(-e "OC_SOCKET_MODE=$SOCKET_MODE")
+for name in OC_MAX_CONNECTIONS OC_REQUEST_DEADLINE OC_MAX_DB_BYTES OC_MAX_ROOM_MESSAGES OC_SEND_RATE OC_SEND_WINDOW; do
+  if [[ -n "${!name:-}" ]]; then
+    ENV_ARGS+=(-e "$name=${!name}")
+  fi
+done
 podman build -f "$ROOT/deploy/Containerfile.secure" -t localhost/openconsensus-secure:preview "$ROOT"
 podman run -d --name openconsensus-secure --pull=never \
  --userns=keep-id --user "$(id -u):$(id -g)" \
@@ -18,8 +35,21 @@ podman run -d --name openconsensus-secure --pull=never \
  --cap-drop=ALL --security-opt=no-new-privileges \
  --pids-limit=64 --memory=256m --cpus=1 \
  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
+ "${ENV_ARGS[@]}" \
  -v "$VAULT/state:/state:rw,Z" \
  -v "$VAULT/secrets:/secrets:ro,Z" \
  -v "$VAULT/channel:/channel:rw,Z" \
  localhost/openconsensus-secure:preview
-echo "Check podman logs openconsensus-secure. Private socket: $VAULT/channel/broker.sock"
+if [[ -n "$TUNNEL_GROUP" ]]; then
+  # The group is applied here, on the host side, where the operator really is a
+  # member of it. Inside the rootless container the tunnel group is not mapped.
+  for _ in $(seq 1 20); do
+    if [[ -S "$SOCK" ]]; then break; fi
+    sleep 0.5
+  done
+  [[ -S "$SOCK" ]] || { echo "Socket not created; check podman logs openconsensus-secure"; exit 1; }
+  chgrp "$TUNNEL_GROUP" "$SOCK"
+  chmod 0660 "$SOCK"
+  echo "Socket shared with group $TUNNEL_GROUP (0660). After any broker restart, run deploy/verify-isolation.py again."
+fi
+echo "Check podman logs openconsensus-secure. Private socket: $SOCK"

@@ -5,8 +5,31 @@ import json
 import os
 import re
 import secrets
+import stat
 import tempfile
 from pathlib import Path
+
+OWNER_ONLY=0o700
+BASE_GROUP=0o710      # tunnel group may traverse the vault, not list it
+CHANNEL_GROUP=0o2750  # setgid: a re-created socket keeps the tunnel group
+
+def tunnel_gid(name):
+    import grp
+    try:
+        gid=grp.getgrnam(name).gr_gid
+    except KeyError:
+        raise SystemExit("Unknown tunnel group") from None
+    if gid==os.getgid():
+        raise SystemExit("Use a dedicated tunnel group, not the operator's primary group")
+    if gid not in os.getgroups():
+        raise SystemExit("Operator account must be a member of the tunnel group")
+    return gid
+
+def checked_dir(d):
+    d.mkdir(mode=OWNER_ONLY,exist_ok=True)
+    if d.is_symlink() or not d.is_dir() or d.stat().st_uid!=os.getuid():
+        raise SystemExit("Unsafe directory")
+    return stat.S_IMODE(d.stat().st_mode)
 
 def main():
     os.umask(0o077)
@@ -16,13 +39,26 @@ def main():
     p.add_argument("action",choices=["init","issue","revoke"])
     p.add_argument("--room")
     p.add_argument("--agent")
+    p.add_argument("--tunnel-group",help="init only: let this dedicated group reach channel/broker.sock (default: owner-only)")
     a=p.parse_args()
+    if a.tunnel_group and a.action!="init":
+        p.error("--tunnel-group is only valid with init")
     base=Path.home()/".openconsensus-vault"
     for d in (base,base/"secrets",base/"state",base/"channel"):
-        d.mkdir(mode=0o700,exist_ok=True)
-        if d.is_symlink() or d.stat().st_uid!=os.getuid():
-            raise SystemExit("Unsafe directory")
-        d.chmod(0o700)
+        checked_dir(d)
+    for d in (base/"secrets",base/"state"):
+        d.chmod(OWNER_ONLY)
+    if a.action=="init":
+        # init (re)applies the channel layout: owner-only unless a tunnel group is named.
+        gid=tunnel_gid(a.tunnel_group) if a.tunnel_group else None
+        for d,group_mode in ((base,BASE_GROUP),(base/"channel",CHANNEL_GROUP)):
+            if gid is None:
+                d.chmod(OWNER_ONLY)
+            else:
+                os.chown(d,-1,gid)
+                d.chmod(group_mode)
+    elif checked_dir(base) not in (OWNER_ONLY,BASE_GROUP) or checked_dir(base/"channel") not in (OWNER_ONLY,CHANNEL_GROUP):
+        raise SystemExit("Unexpected vault permissions; run init")
     key,reg=base/"secrets/data.key",base/"secrets/agents.json"
     if key.is_symlink() or reg.is_symlink():
         raise SystemExit("Unsafe secret path")
@@ -36,7 +72,7 @@ def main():
             with reg.open("x") as f:
                 f.write("{}")
         key.chmod(0o600);reg.chmod(0o600)
-        print("Vault initialized")
+        print("Vault initialized"+(" (tunnel group access to channel)" if a.tunnel_group else ""))
         return
     if not key.is_file() or not reg.is_file():
         raise SystemExit("Run init first")
