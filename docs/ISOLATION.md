@@ -21,6 +21,7 @@ git clone --branch security/isolated-vps https://github.com/MandersonGenelhud/Op
 cd OpenConsensus
 bash deploy/start-secure.sh
 podman logs openconsensus-secure
+python3 deploy/verify-isolation.py
 python3 deploy/security-admin.py issue --room demo --agent claude
 python3 deploy/security-admin.py issue --room demo --agent codex
 ```
@@ -39,4 +40,4 @@ python3 deploy/security-admin.py revoke --room demo --agent claude
 
 ## Mandatory verification before real use
 
-Inspect the actual container mounts, network mode, non-root UID, dropped capabilities and resource limits. Verify outbound connections fail and host directories are absent; verify private socket message exchange and denied cross-room requests. Run unit tests with requirements-security.txt installed. Do not deploy if a check fails. Do not publish ports or mount other projects. Container, SSH and real VPS tests are pending; autostart, key rotation, storage quotas and backup automation are not implemented. The launch script fails if required restrictions cannot be applied.
+Run python3 deploy/verify-isolation.py as the dedicated operator. This checks the actual container mounts, network mode, UID, capabilities, resource limits, a harmless host canary, read-only image and invalid-token rejection over the private Unix socket. Treat any failure as a deployment blocker; the script does not certify production safety. Verify outbound connections fail and host directories are absent; verify private socket message exchange and denied cross-room requests. Run unit tests with requirements-security.txt installed. Do not deploy if a check fails. Do not publish ports or mount other projects. Container, SSH and real VPS tests are pending; autostart, key rotation, storage quotas and backup automation are not implemented. The launch script fails if required restrictions cannot be applied.
