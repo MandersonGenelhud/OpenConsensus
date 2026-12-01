@@ -88,3 +88,173 @@ Replace the digest in `deploy/Containerfile.secure` (keep the `3.12` line unless
 the lock is regenerated for another Python), record the date here, rebuild, run
 the test suite and `deploy/verify-isolation.py` again. Never use a digest
 copied from an unauthenticated third-party page.
+
+## 3. Physical disk quota for the broker state **(admin, root)**
+
+The broker limits (`OC_MAX_DB_BYTES`, per-room caps, rate limits) are
+application-level; a bug or a crafted workload could still grow files under
+`state/` (SQLite journal/WAL, audit log). The state directory therefore lives on
+its own fixed-size filesystem:
+
+```bash
+# as root, once (size is configurable; default 1G, minimum 64M):
+bash deploy/host-setup.sh quota --operator OPERATOR --size 1G --dry-run   # review the plan
+bash deploy/host-setup.sh quota --operator OPERATOR --size 1G
+```
+
+What it does (each privileged command is printed as `+ ...` before it runs):
+
+1. Checks the operator account (non-root; home owned by it, no symlink in the
+   path) and creates `~OPERATOR/.openconsensus-vault/state` (0700) if missing.
+2. Allocates a root-owned image (default
+   `/var/lib/openconsensus-quota/OPERATOR-state.img`, mode 0600) with
+   `fallocate` — the blocks are reserved immediately, not sparse — and formats
+   it ext4 with 0 % reserved blocks, the root directory owned by the operator.
+3. Mounts it at the state directory with `loop,nodev,nosuid,noexec`, then
+   `chown OPERATOR` + `chmod 0700` on the mount root (`lost+found` stays root-owned
+   and is ignored by the broker).
+4. Prints, **without installing**, an `/etc/fstab` line and the equivalent
+   systemd `.mount` unit (ordered `Before=user@UID.service`, so a lingering
+   user manager starts the broker only after the mount). Install one of them.
+
+Idempotent: if the state directory is already mounted from that image it only
+re-applies ownership and mount flags; an existing image is never reformatted or
+resized. It refuses (exit 3) when `state/` already holds data, unless
+`--migrate-existing` is given: then the broker must be stopped (the script
+checks the socket does not answer), the old directory is renamed
+`state.pre-quota-<UTC time>` (kept for you to delete), and its contents are
+copied into the new filesystem. It refuses a state path that is already a mount
+of something else, an image inside the operator's home, and symlinks.
+
+Fail-closed: `start-secure.sh` (and the generated Quadlet/systemd units, section
+8) refuse to start while `state/` is not a mount point; `verify-isolation.py`
+fails unless `state/` is a separate mount, on a different device than the home
+directory, mounted `nodev,nosuid,noexec`, with a total size no larger than
+`OC_STATE_MAX_BYTES` (default 4 GiB). `OC_REQUIRE_STATE_MOUNT=0` downgrades both
+to a warning — only for development machines.
+
+When the filesystem is full, SQLite writes fail and sends return HTTP 507
+("Storage quota exceeded"); other users of the host are not affected. To grow
+it: stop the broker, `umount`, `e2fsck -f IMG`, `truncate -s 2G IMG` (or
+`fallocate -l 2G IMG`), `resize2fs IMG`, mount again.
+
+**Alternative: XFS project quotas.** If `/home` is XFS mounted with `prjquota`
+(`pquota`), a loop image is unnecessary: assign the state directory to a project
+and set a hard block limit, e.g.
+`echo '42:/home/OPERATOR/.openconsensus-vault/state' >> /etc/projects`,
+`echo 'openconsensus:42' >> /etc/projid`,
+`xfs_quota -x -c 'project -s openconsensus' /home`,
+`xfs_quota -x -c 'limit -p bhard=1g openconsensus' /home`; check with
+`xfs_quota -x -c 'report -pbih' /home`. Project quotas do not give a separate
+mount, so run `verify-isolation.py` with `OC_REQUIRE_STATE_MOUNT=0` and
+`OC_STATE_MAX_BYTES` unchanged, and record the `xfs_quota` report as evidence
+instead; the start scripts likewise need `OC_REQUIRE_STATE_MOUNT=0`. (ext4 also
+supports project quotas with `-O project,quota` and `prjquota`; same caveat.)
+
+**Validate on host:** the loopback path was exercised for real (root, loop
+devices, ext4) in the maintainers' sandbox, including ENOSPC at the limit and
+detection by the verifier; persistence across reboot, SELinux relabelling of the
+loop filesystem by Podman's `:Z`, and the systemd ordering were not. After a
+reboot run: `findmnt ~OPERATOR/.openconsensus-vault/state` and
+`python3 deploy/verify-isolation.py`.
+
+## 4. Tunnel-only SSH account **(admin, root)**
+
+The broker account owns `data.key`, the token registry and Podman; it must never
+be the SSH login used by a workstation where AI agents run. A second account can
+only forward the broker socket:
+
+```bash
+# as root; names are defaults/placeholders
+bash deploy/host-setup.sh tunnel --operator OPERATOR --tunnel-user oc-tunnel \
+     --tunnel-group oc-tunnel --pubkey /root/workstation-1.pub --dry-run
+bash deploy/host-setup.sh tunnel --operator OPERATOR --pubkey /root/workstation-1.pub
+# review the printed drop-in, then write and validate it (still no reload):
+bash deploy/host-setup.sh tunnel --operator OPERATOR --write-sshd-dropin
+systemctl reload ssh            # Debian/Ubuntu (RHEL family: sshd), YOU decide when
+```
+
+The script creates the group and the account (`useradd --system`, shell
+`nologin`, primary group `oc-tunnel` and no other group, password field `*` so
+no password can ever match — not `!`, which with `UsePAM no` would also block
+public keys), adds the operator to the group (log in again afterwards), gives the
+group search-only access to the operator's home (`setfacl -m g:oc-tunnel:--x`),
+creates `~oc-tunnel/.ssh` (0700) and, with `--pubkey`, appends the key as
+`restrict,port-forwarding <key>` (no PTY, agent or X11 forwarding even if sshd
+were misconfigured). Existing accounts are checked and never silently modified:
+a tunnel account with a login shell, another primary group or extra groups is
+refused (exit 3).
+
+The sshd drop-in (`/etc/ssh/sshd_config.d/10-openconsensus-tunnel.conf`, written
+only with `--write-sshd-dropin`, previous file backed up as `.bak-<time>`):
+
+```
+Match User oc-tunnel
+    PermitTTY no
+    ForceCommand /usr/sbin/nologin
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding local
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTunnel no
+    GatewayPorts no
+    PermitListen none
+    PermitOpen none
+    PermitUserRC no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    AuthenticationMethods publickey
+Match all
+```
+
+After writing, the script runs `sshd -t`; on failure it restores the previous
+file (or removes the new one) and exits 1. It then runs
+`sshd -T -C user=oc-tunnel,host=localhost,addr=127.0.0.1` and compares the
+*effective* values of the eight restrictions; a mismatch (e.g. an earlier
+drop-in or `Match` block wins — sshd uses the first value it reads, hence the
+`10-` prefix) is reported and exits 1. sshd is never reloaded by the script. It
+warns if `/etc/ssh/sshd_config` lacks `Include /etc/ssh/sshd_config.d/*.conf`.
+
+Then start the broker with the group opt-in (as OPERATOR, after logging in again):
+`OC_TUNNEL_GROUP=oc-tunnel bash deploy/start-secure.sh`.
+
+### Client side (each trusted workstation)
+
+- One dedicated key pair **per workstation**, ideally hardware-backed
+  (`ssh-keygen -t ed25519-sk`) or with a passphrase; never reuse a personal or
+  admin key.
+- Keep it **out of any ssh-agent the AI agents can reach** (agents running as
+  your user can use a loaded agent socket): use `IdentityAgent none` and
+  `IdentitiesOnly yes` for this host, and run the tunnel from a separate
+  terminal or a service of a different OS user.
+- `~/.ssh/config` sketch:
+  ```
+  Host oc-tunnel
+      HostName HOST
+      User oc-tunnel
+      IdentityFile ~/.ssh/oc_tunnel_ws1
+      IdentitiesOnly yes
+      IdentityAgent none
+      ForwardAgent no
+      ExitOnForwardFailure yes
+      ServerAliveInterval 30
+  ```
+- Open the tunnel (loopback only):
+  `ssh -N -L 127.0.0.1:8765:/home/OPERATOR/.openconsensus-vault/channel/broker.sock oc-tunnel`
+  or a private local socket:
+  `ssh -N -L /home/me/.oc/broker.sock:/home/OPERATOR/.openconsensus-vault/channel/broker.sock oc-tunnel`
+  (directory `~/.oc` mode 0700) together with `mcp_bridge.py --broker-socket`.
+- Revoke a workstation by deleting its line from `~oc-tunnel/.ssh/authorized_keys`.
+
+**Known limitation:** OpenSSH cannot restrict *which* Unix socket path a session
+forwards (`PermitOpen`/`PermitListen` cover TCP and remote listeners only).
+`oc-tunnel` can connect to any socket its filesystem permissions allow, so the
+boundary is: it is in no group but `oc-tunnel`, the vault is `0710`, `channel/`
+`2750`, the socket `0660`, and `secrets/`/`state/` stay `0700`.
+
+**Validate on host** (the flow was tested against fake system commands, not a
+real sshd): `ssh oc-tunnel@HOST` gives no shell; `ssh -N -L 8766:127.0.0.1:22 oc-tunnel@HOST`
+then `nc 127.0.0.1 8766` is refused (TCP forwarding); `ssh -A oc-tunnel@HOST`
+forwards no agent; the Unix-socket tunnel works; `sudo -u oc-tunnel ls
+/home/OPERATOR/.openconsensus-vault/secrets` fails; `sshd -T -C user=oc-tunnel,host=x,addr=127.0.0.1`
+shows the values above.

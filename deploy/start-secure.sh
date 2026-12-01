@@ -17,6 +17,14 @@ else
   python3 "$ROOT/deploy/security-admin.py" init
   SOCKET_MODE=0600
 fi
+# Physical disk quota (deploy/host-setup.sh quota): refuse to start while the
+# state directory is not its own mount, so a failed mount fails closed instead
+# of letting the database grow on the home filesystem.
+if [[ "${OC_REQUIRE_STATE_MOUNT:-1}" != 0 ]] && ! mountpoint -q "$VAULT/state"; then
+  echo "$VAULT/state is not a separate mount (run deploy/host-setup.sh quota as root,"
+  echo "or set OC_REQUIRE_STATE_MOUNT=0 to start without a physical quota)."
+  exit 1
+fi
 if podman container exists openconsensus-secure; then
   echo "Container exists; inspect before replacement."
   exit 1

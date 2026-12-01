@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import stat
 import subprocess
@@ -22,6 +23,75 @@ def require(condition, label):
     if not condition:
         raise SystemExit("FAIL: " + label)
     print("PASS: " + label)
+
+def warn(label):
+    print("WARN: " + label)
+
+def unescape_mount(field):
+    """Mount table fields escape space, tab, newline and backslash as octal."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+def parse_mountinfo(text):
+    """/proc/<pid>/mountinfo -> list of dicts (see proc(5))."""
+    mounts = []
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        a, b = left.split(), right.split()
+        if len(a) < 6 or len(b) < 2:
+            continue
+        mounts.append({"id": a[0], "parent": a[1], "dev": a[2], "root": unescape_mount(a[3]),
+                       "mount_point": unescape_mount(a[4]), "options": set(a[5].split(",")),
+                       "fstype": b[0], "source": unescape_mount(b[1]),
+                       "super_options": set(b[2].split(",")) if len(b) > 2 else set()})
+    return mounts
+
+def state_quota_findings(state, home, mountinfo_text, max_bytes, stat=os.stat, statvfs=os.statvfs):
+    """(ok, label) pairs: state must be its own bounded nodev/nosuid/noexec mount."""
+    state = os.path.realpath(state)
+    entries = [m for m in parse_mountinfo(mountinfo_text) if m["mount_point"] == state]
+    if not entries:
+        return [(False, "state directory is a separate mount (deploy/host-setup.sh quota)")]
+    mount = entries[-1]  # the topmost mount on that path is the visible one
+    findings = [(True, "state directory is a separate mount (%s on %s)" % (mount["fstype"], mount["source"]))]
+    findings.append((stat(state).st_dev != stat(home).st_dev, "state filesystem differs from the home filesystem"))
+    missing = {"nodev", "nosuid", "noexec"} - mount["options"]
+    findings.append((not missing, "state mounted nodev,nosuid,noexec" + (" (missing: %s)" % ",".join(sorted(missing)) if missing else "")))
+    vfs = statvfs(state)
+    size = vfs.f_blocks * vfs.f_frsize
+    findings.append((0 < size <= max_bytes, "state filesystem size %d MiB <= OC_STATE_MAX_BYTES (%d MiB)" % (size // 2**20, max_bytes // 2**20)))
+    return findings
+
+def env_flag(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if raw not in ("0", "1"):
+        raise SystemExit(name + " must be 0 or 1")
+    return raw == "1"
+
+def env_bytes(name, default):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    if not raw.isdigit() or int(raw) < 1:
+        raise SystemExit(name + " must be a positive integer (bytes)")
+    return int(raw)
+
+def check_state_quota(base, mountinfo_text=None):
+    """FAIL by default; OC_REQUIRE_STATE_MOUNT=0 downgrades to warnings."""
+    strict = env_flag("OC_REQUIRE_STATE_MOUNT", True)
+    max_bytes = env_bytes("OC_STATE_MAX_BYTES", 4 * 2**30)
+    if mountinfo_text is None:
+        mountinfo_text = Path("/proc/self/mountinfo").read_text()
+    for ok, label in state_quota_findings(base/"state", Path.home(), mountinfo_text, max_bytes):
+        if ok:
+            print("PASS: " + label)
+        elif strict:
+            require(False, label + " [set OC_REQUIRE_STATE_MOUNT=0 to downgrade to a warning]")
+        else:
+            warn(label)
 
 def mode_of(path):
     st = path.lstat()
@@ -109,6 +179,7 @@ print(json.dumps({"nonroot":os.getuid()!=0,"caps_zero":int(status["CapEff"].stri
         for label,value in result.items():
             require(value is True,label)
     check_vault_permissions(base)
+    check_state_quota(base)
     class UnixHTTP(http.client.HTTPConnection):
         def connect(self):
             self.sock=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
