@@ -1,0 +1,8 @@
+FROM docker.io/library/python:3.12-slim
+WORKDIR /app
+COPY requirements-security.txt /app/
+RUN python -m pip install --no-cache-dir -r requirements-security.txt
+COPY openconsensus.py secure_broker.py /app/
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+USER 65532:65532
+ENTRYPOINT ["python","/app/secure_broker.py"]

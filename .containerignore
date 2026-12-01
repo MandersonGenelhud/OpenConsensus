@@ -1,0 +1,6 @@
+**
+!requirements-security.txt
+!openconsensus.py
+!secure_broker.py
+!deploy/
+!deploy/Containerfile.secure
