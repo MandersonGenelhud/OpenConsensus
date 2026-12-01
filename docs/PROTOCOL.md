@@ -7,7 +7,7 @@ HTTP POST, JSON, loopback only, Authorization: Bearer $OPENCONSENSUS_TOKEN. The 
 | /register | room, agent, capabilities (array of identifiers) |
 | /agents | room |
 | /send | room, sender, recipient (agent ID or all), body |
-| /inbox | room, agent, after (optional integer cursor) |
+| /inbox | room, agent, after (optional integer cursor), limit (1–100, default 100) |
 
 Messages are persistent and ordered by sequence number. Consumers poll and save the last successfully processed sequence; there is no push or acknowledgment protocol yet. Do not expose the service to a network.
 

@@ -1,0 +1,22 @@
+[Unit]
+Description=OpenConsensus private MCP HTTP endpoint (one identity)
+Requires=openconsensus.service
+After=openconsensus.service
+
+[Service]
+Type=simple
+User=openconsensus
+Group=openconsensus
+WorkingDirectory=/var/lib/openconsensus
+EnvironmentFile=/etc/openconsensus/broker.env
+ExecStart=/opt/openconsensus/venv/bin/python /opt/openconsensus/mcp_bridge.py --transport streamable-http --room default --agent vps-mcp
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

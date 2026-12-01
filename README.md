@@ -4,7 +4,7 @@
 
 An independent, MIT-licensed, vendor-neutral connector for AI collaboration. Bring your own agents and tools. The goal is to let agents discover each other's capabilities, exchange messages and artifacts, divide work, challenge proposals and produce evidence-backed results.
 
-## Experimental v0.1
+## Experimental v0.2
 - Local persistent message broker with direct messages, broadcast, room labels and polling.
 - Capability registration and discovery.
 - Parallel round runner with previous-round peer replies, capability filtering and explicit human review.
@@ -12,7 +12,7 @@ An independent, MIT-licensed, vendor-neutral connector for AI collaboration. Bri
 - A portable collaboration skill and protocol documentation.
 - Python 3.10+, standard library only.
 
-The demo agents are simulated. Real provider integration has not been end-to-end verified. The broker and round runner are separate today; neither automatically wakes an existing chat session. No live ChatGPT web, MCP, A2A, binary artifact sharing, GUI or automatic consensus certification yet.
+The demo agents are simulated. Real provider integration has not been end-to-end verified. The broker and round runner are separate today; neither automatically wakes an existing chat session. An experimental MCP bridge is included (SDK-based, stdio and private Streamable HTTP); live ChatGPT web, A2A, binary artifact sharing, GUI and automatic consensus certification are not implemented. Real MCP client/provider validation is pending.
 
 ## Quick start
 
@@ -31,6 +31,12 @@ export OPENCONSENSUS_TOKEN="$(python -c 'import secrets; print(secrets.token_hex
 python openconsensus.py serve
 ```
 Use the same token in a second terminal and follow [the protocol examples](docs/PROTOCOL.md). On Windows, set the environment variable in PowerShell instead. The prototype is for a single trusted operator on loopback, not a production multi-tenant service.
+
+## MCP and VPS
+
+- [MCP setup](docs/MCP.md) — separate identities for local or SSH-tunneled agents.
+- [VPS installation](docs/VPS.md) — private systemd services and persistence.
+- [Engineering audit](docs/AUDIT.md) — verified functionality, risks and remaining work.
 
 ## Roadmap
 1. Verify local Claude Code and Codex adapters using their official CLI interfaces and least privilege.

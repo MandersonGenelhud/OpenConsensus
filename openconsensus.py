@@ -56,12 +56,12 @@ class RoomStore:
                 raise ValueError("Register participants first")
             seq = c.execute("INSERT INTO messages(room,sender,recipient,body,created) VALUES(?,?,?,?,?)", (room,sender,recipient,body,time.time())).lastrowid
         return {"seq": seq}
-    def inbox(self, room, agent, after=0):
+    def inbox(self, room, agent, after=0, limit=100):
         ident(room); ident(agent)
-        if type(after) is not int or after < 0 or agent not in {a["id"] for a in self.agents(room)}:
+        if type(limit) is not int or not 1 <= limit <= 100 or type(after) is not int or after < 0 or agent not in {a["id"] for a in self.agents(room)}:
             raise ValueError("Invalid agent or cursor")
         with closing(self.db()) as c:
-            rows = c.execute("SELECT seq,sender,recipient,body,created FROM messages WHERE room=? AND seq>? AND (recipient=? OR recipient='all') AND sender<>? ORDER BY seq LIMIT 100", (room,after,agent,agent))
+            rows = c.execute("SELECT seq,sender,recipient,body,created FROM messages WHERE room=? AND seq>? AND (recipient=? OR recipient='all') AND sender<>? ORDER BY seq LIMIT ?", (room,after,agent,agent,limit))
             return [dict(zip(("seq","sender","recipient","body","created"),r)) for r in rows]
 
 def reply(spec, prompt):
