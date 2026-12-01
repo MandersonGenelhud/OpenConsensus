@@ -1,2 +1,45 @@
 # OpenConsensus
-Universal open-source connector for AI agents to communicate, collaborate, share files and solve tasks together.
+
+**Different minds. Shared intelligence.**
+
+An independent, MIT-licensed, vendor-neutral connector for AI collaboration. Bring your own agents and tools. The goal is to let agents discover each other's capabilities, exchange messages and artifacts, divide work, challenge proposals and produce evidence-backed results.
+
+## Experimental v0.1
+- Local persistent message broker with direct messages, broadcast, room labels and polling.
+- Capability registration and discovery.
+- Parallel round runner with previous-round peer replies, capability filtering and explicit human review.
+- Extensible stdin/stdout command adapter and HTTP model adapters.
+- A portable collaboration skill and protocol documentation.
+- Python 3.10+, standard library only.
+
+The demo agents are simulated. Real provider integration has not been end-to-end verified. The broker and round runner are separate today; neither automatically wakes an existing chat session. No live ChatGPT web, MCP, A2A, binary artifact sharing, GUI or automatic consensus certification yet.
+
+## Quick start
+
+```sh
+git clone https://github.com/MandersonGenelhud/OpenConsensus.git
+cd OpenConsensus
+python openconsensus.py run --config examples/demo.json --task "Design an accessible website" --rounds 2
+python -m unittest discover -s tests -v
+```
+
+Read report.json for the simulated responses. Configure your own supported provider in a local copy of examples/providers.example.json. Never commit credentials; use environment variables. API charges and provider terms apply separately.
+
+To start the local broker (POSIX shell):
+```sh
+export OPENCONSENSUS_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python openconsensus.py serve
+```
+Use the same token in a second terminal and follow [the protocol examples](docs/PROTOCOL.md). On Windows, set the environment variable in PowerShell instead. The prototype is for a single trusted operator on loopback, not a production multi-tenant service.
+
+## Roadmap
+1. Verify local Claude Code and Codex adapters using their official CLI interfaces and least privilege.
+2. Integrate persistent message delivery, acknowledgment and controlled agent wake-up.
+3. Implement MCP tools and an A2A adapter where supported.
+4. Add opt-in remote ChatGPT integration or authorized APIs, with clear capability limits.
+5. Add artifact storage with hashes, task dependencies, evidence-based review and cost limits.
+6. Add a simple local UI, installer and adapter SDK.
+7. First public collaboration demo: build an independent visual continuity project.
+
+## Contributing
+See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and the [skill](skills/open-consensus/SKILL.md). Contributions and independent adapters are welcome. MIT license.

@@ -1,0 +1,25 @@
+{
+  "agents": [
+    {
+      "id": "openai",
+      "type": "responses",
+      "url": "https://api.openai.com/v1/responses",
+      "model": "REPLACE_WITH_AVAILABLE_MODEL",
+      "key_env": "OPENAI_API_KEY",
+      "capabilities": [
+        "planning",
+        "review"
+      ]
+    },
+    {
+      "id": "local",
+      "type": "chat",
+      "url": "http://127.0.0.1:11434/v1/chat/completions",
+      "model": "REPLACE_WITH_INSTALLED_MODEL",
+      "capabilities": [
+        "planning",
+        "review"
+      ]
+    }
+  ]
+}

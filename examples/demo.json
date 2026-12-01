@@ -1,0 +1,26 @@
+{
+  "agents": [
+    {
+      "id": "designer",
+      "type": "demo",
+      "capabilities": [
+        "design"
+      ]
+    },
+    {
+      "id": "engineer",
+      "type": "demo",
+      "capabilities": [
+        "code"
+      ]
+    },
+    {
+      "id": "reviewer",
+      "type": "demo",
+      "capabilities": [
+        "review",
+        "code"
+      ]
+    }
+  ]
+}

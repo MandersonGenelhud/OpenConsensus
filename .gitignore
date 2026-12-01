@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# OpenConsensus local data
+report.json
+*.sqlite3
+*.sqlite3-*
+config.local.json
