@@ -11,11 +11,13 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-mcp.lock
 ```
 
-On Windows use .venv/Scripts/python.exe. Set OPENCONSENSUS_TOKEN in the MCP subprocess environment through your host's secret/environment configuration. Do not commit it. Configure each host to launch the absolute path to the virtual environment Python executable with arguments:
+On Windows use .venv/Scripts/python.exe. Give each agent its own token in its own file and pass it with `--token-file` (preferred; see [OPERATIONS.md](OPERATIONS.md#5-per-agent-credentials-client-side)). The file must be a regular file (not a symlink) owned by the user running the bridge with mode 0600 on POSIX; the bridge refuses anything group- or world-accessible. On Windows restrict it with NTFS permissions to the agent's account. Do not commit it. Configure each host to launch the absolute path to the virtual environment Python executable with arguments:
 
 ```text
-/absolute/path/OpenConsensus/mcp_bridge.py --room default --agent claude-code
+/absolute/path/OpenConsensus/mcp_bridge.py --room default --agent claude-code --token-file /home/agent-claude/.config/openconsensus/token
 ```
+
+`OPENCONSENSUS_TOKEN` in the subprocess environment still works but is deprecated (it prints a warning; `--token-file` wins when both are set). Environment variables are visible in `/proc/PID/environ` to every process of the same OS user, and MCP host configuration files often hold them in clear text.
 
 Use a different agent ID for Codex, e.g. codex, and the same room for collaboration. The host manages the stdio subprocess. Use your host's supported MCP configuration; see https://code.claude.com/docs/en/mcp and https://developers.openai.com/codex/mcp. For other clients, use the same stdio contract or implement the documented broker HTTP protocol.
 

@@ -258,3 +258,28 @@ then `nc 127.0.0.1 8766` is refused (TCP forwarding); `ssh -A oc-tunnel@HOST`
 forwards no agent; the Unix-socket tunnel works; `sudo -u oc-tunnel ls
 /home/OPERATOR/.openconsensus-vault/secrets` fails; `sshd -T -C user=oc-tunnel,host=x,addr=127.0.0.1`
 shows the values above.
+
+## 5. Per-agent credentials (client side)
+
+The broker authenticates *tokens*, not models: whoever can read Codex's token
+can speak as Codex. On the workstation:
+
+- **One OS user per agent client** where possible (e.g. `agent-claude`,
+  `agent-codex`), each running its own MCP host and bridge. A process of one
+  user cannot read the other's 0600 token file, environment or memory.
+- At minimum, **one token file per agent**, mode 0600, outside any repository
+  or directory the agents work in, e.g.
+  `~agent-claude/.config/openconsensus/token` (directory 0700). Never place two
+  agents' tokens where one agent's tools can read them.
+- Pass it with `mcp_bridge.py --token-file PATH`. The bridge refuses symlinks,
+  non-regular files, files owned by another user and (POSIX) files readable or
+  writable by group/others; it strips surrounding whitespace, keeps the token in
+  a redacted holder (`repr` shows `<redacted>`, pickling is refused), removes
+  `OPENCONSENSUS_TOKEN` from its own environment, and reports broker/network
+  failures by class name only. Tool results and errors never contain the token,
+  and it never appears in `argv`.
+- Write the file without echoing the token into shell history, e.g.
+  `install -m 600 /dev/null ~/.config/openconsensus/token && "$EDITOR" ~/.config/openconsensus/token`,
+  or pipe `security-admin.py issue` output over SSH straight into it.
+- If both agents must run under one OS user, they can read each other's token:
+  treat them as one trust domain, and give them different rooms if that matters.
