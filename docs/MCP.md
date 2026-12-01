@@ -8,7 +8,7 @@ Start the broker locally or establish the SSH forwarding in [VPS.md](VPS.md). In
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-mcp.txt
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-mcp.lock
 ```
 
 On Windows use .venv/Scripts/python.exe. Set OPENCONSENSUS_TOKEN in the MCP subprocess environment through your host's secret/environment configuration. Do not commit it. Configure each host to launch the absolute path to the virtual environment Python executable with arguments:

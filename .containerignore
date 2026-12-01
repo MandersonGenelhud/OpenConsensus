@@ -1,5 +1,5 @@
 **
-!requirements-security.txt
+!requirements-security.lock
 !openconsensus.py
 !secure_broker.py
 !deploy/
