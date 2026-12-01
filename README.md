@@ -4,7 +4,7 @@
 
 An independent, MIT-licensed, vendor-neutral connector for AI collaboration. Bring your own agents and tools. The goal is to let agents discover each other's capabilities, exchange messages and artifacts, divide work, challenge proposals and produce evidence-backed results.
 
-## Experimental v0.2
+## Experimental v0.3 security preview
 - Local persistent message broker with direct messages, broadcast, room labels and polling.
 - Capability registration and discovery.
 - Parallel round runner with previous-round peer replies, capability filtering and explicit human review.
@@ -33,6 +33,8 @@ python openconsensus.py serve
 Use the same token in a second terminal and follow [the protocol examples](docs/PROTOCOL.md). On Windows, set the environment variable in PowerShell instead. The prototype is for a single trusted operator on loopback, not a production multi-tenant service.
 
 ## MCP and VPS
+
+**Shared VPS:** use [the isolated VPS security preview](docs/ISOLATION.md). Do not run the legacy shared-token broker with untrusted agents. The isolated profile has scoped tokens, encrypted message bodies, rootless containers and no runtime network. Target VPS verification is pending.
 
 - [MCP setup](docs/MCP.md) — separate identities for local or SSH-tunneled agents.
 - [VPS installation](docs/VPS.md) — private systemd services and persistence.
