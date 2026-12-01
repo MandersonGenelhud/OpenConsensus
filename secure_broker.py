@@ -7,6 +7,7 @@ import os
 import secrets
 import socket
 import socketserver
+import sqlite3
 import stat
 import threading
 import time
@@ -76,6 +77,18 @@ class EncryptedStore(RoomStore):
                 c.execute("INSERT INTO security_meta VALUES(1,?)",(self.seal(b"OpenConsensus",b"key-check"),))
             elif self.unseal(row[0],b"key-check")!=b"OpenConsensus":
                 raise ValueError("Wrong key")
+    def db(self):
+        c=super().db()
+        try:
+            page_size=c.execute("PRAGMA page_size").fetchone()[0]
+            limit=max(1,self.max_db_bytes//page_size)
+            actual=c.execute("PRAGMA max_page_count="+str(limit)).fetchone()[0]
+            if actual>limit:
+                raise QuotaExceeded()
+            return c
+        except BaseException:
+            c.close()
+            raise
     def seal(self,data,aad):
         nonce=secrets.token_bytes(12)
         return nonce+self.cipher.encrypt(nonce,data,aad)
@@ -135,6 +148,7 @@ class ScopedAPI:
     def __init__(self,store,registry,send_rate=DEFAULTS["send_rate"],send_window=DEFAULTS["send_window"]):
         self.store,self.registry=store,Path(registry)
         self.limiter=RateLimiter(send_rate,send_window)
+        self.register_limiter=RateLimiter(10,60)
     def identity(self,auth):
         if not auth.startswith("Bearer "):
             raise Denied()
@@ -161,7 +175,14 @@ class ScopedAPI:
             raise Denied()
         if route=="/send":
             self.limiter.check((room,agent))
-        return method(**data)
+        elif route=="/register":
+            self.register_limiter.check((room,agent))
+        try:
+            return method(**data)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc,"sqlite_errorcode",None)==sqlite3.SQLITE_FULL or str(exc)=="database or disk is full":
+                raise QuotaExceeded() from None
+            raise
 
 class _DeadlineReader(io.RawIOBase):
     """Socket reader enforcing one absolute deadline for the whole request."""
@@ -203,7 +224,7 @@ def handler(api,deadline=DEFAULTS["request_deadline"]):
                 self.out(413,{"error":"Message too large"})
             except LimitExceeded as e:
                 self.out(e.status,{"error":e.message},e.retry_after)
-            except (ValueError,TypeError,KeyError):
+            except (ValueError,TypeError,KeyError,RecursionError):
                 self.out(400,{"error":"Invalid request"})
             except Exception:
                 self.out(500,{"error":"Request failed"})
