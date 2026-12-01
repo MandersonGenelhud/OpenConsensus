@@ -1,3 +1,4 @@
+from contextlib import closing
 import hashlib
 import json
 import secrets
@@ -45,7 +46,7 @@ class SecurityTests(unittest.TestCase):
             EncryptedStore(self.path/"secure.db",secrets.token_bytes(32))
     def test_tampered_ciphertext(self):
         self.store.send("one","alice","bob","hello")
-        with self.store.db() as c:
+        with closing(self.store.db()) as c, c:
             data=c.execute("SELECT body FROM messages").fetchone()[0]
             c.execute("UPDATE messages SET body=?",(data[:-1]+bytes([data[-1]^1]),))
         with self.assertRaises(InvalidTag):
