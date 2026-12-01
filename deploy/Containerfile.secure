@@ -1,5 +1,8 @@
-# Base image: see docs/ISOLATION.md "Base image digest" before building.
-FROM docker.io/library/python:3.12-slim
+# Base image pinned by manifest-list digest (recorded 01/12/2026). Before the
+# first build, confirm it as described in docs/OPERATIONS.md, section 2
+# ("Base image digest"); refresh it the same way. The tag is informational:
+# with a digest present, Podman resolves the image by digest only.
+FROM docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 WORKDIR /app
 # Hash-locked dependencies only: every package (including cffi/pycparser) must
 # match a sha256 in the lock, and nothing is built from source.
