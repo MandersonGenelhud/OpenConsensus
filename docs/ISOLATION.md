@@ -27,17 +27,78 @@ python3 deploy/security-admin.py issue --room demo --agent codex
 ```
 Each issued token goes into its own trusted MCP client secret configuration. Never paste a token or key into chat or commit it. Issue/revoke serially as one operator. The base image tag and Python dependency range should be pinned to reviewed digests/versions for a production release.
 
-On the trusted workstation, the human opens a tunnel (replace the operator, hostname and absolute home):
+### Tunnel through a separate tunnel-only account (recommended)
+
+Do not open the tunnel as the broker operator account: that account owns `data.key`, the token registry and Podman. Use a second account that can only forward to the socket. An administrator (root) prepares it once; the names `oc-tunnel` (group and user) and `OPERATOR` are examples:
+
 ```bash
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:/home/OPERATOR/.openconsensus-vault/channel/broker.sock OPERATOR@HOST
+groupadd --system oc-tunnel
+useradd --system --create-home --gid oc-tunnel --shell /usr/sbin/nologin oc-tunnel
+usermod -aG oc-tunnel OPERATOR                 # operator must be a member to chgrp; log in again afterwards
+setfacl -m g:oc-tunnel:--x /home/OPERATOR      # traverse only, no listing (or an equivalent mode)
+install -d -m 700 -o oc-tunnel -g oc-tunnel ~oc-tunnel/.ssh
+# put the tunnel public key (own key pair, passphrase or hardware token) in ~oc-tunnel/.ssh/authorized_keys, mode 600
 ```
+
+`/etc/ssh/sshd_config` (then `sshd -t` and reload):
+```
+Match User oc-tunnel
+    PermitTTY no
+    ForceCommand /usr/sbin/nologin
+    AllowTcpForwarding no
+    AllowStreamLocalForwarding local
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    GatewayPorts no
+    PermitListen none
+    PasswordAuthentication no
+    AuthenticationMethods publickey
+```
+
+As the operator, start the broker with the group opt-in, and verify with the same variable:
+```bash
+OC_TUNNEL_GROUP=oc-tunnel bash deploy/start-secure.sh
+OC_TUNNEL_GROUP=oc-tunnel python3 deploy/verify-isolation.py
+```
+This makes `~/.openconsensus-vault` `0710` and `channel/` `2750` with group `oc-tunnel`, and the socket `0660` group `oc-tunnel`. `secrets/` and `state/` stay `0700`. Without `OC_TUNNEL_GROUP`, every `init` (and so every start) returns to owner-only (`0700`/`0600`).
+
+How this interacts with rootless Podman (`--userns=keep-id`): the operator UID/GID are mapped into the container, but supplementary groups such as `oc-tunnel` are not, so the broker cannot `chgrp` the socket itself. The broker only sets the mode (`OC_SOCKET_MODE=0660`, passed by `start-secure.sh`); the group is applied from the host side by `start-secure.sh` after the socket appears, where the operator really is a member. The setgid bit on `channel/` should make a socket re-created after a broker restart inherit the group; this was not verified inside a container. After any restart, run `verify-isolation.py` again. Access to the socket is gated by `channel/` (group `oc-tunnel`, no access for others), so a different primary group on the socket does not expose it to other users.
+
+On the trusted workstation, the human opens the tunnel (replace the hostname and the operator's absolute home):
+```bash
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:8765:/home/OPERATOR/.openconsensus-vault/channel/broker.sock oc-tunnel@HOST
+```
+**Validate on the target before real use** (none of this was tested against a real sshd or Podman): `ssh oc-tunnel@HOST` must not give a shell; `ssh -L 8766:127.0.0.1:22 oc-tunnel@HOST` (TCP forwarding) must be refused; the Unix-socket tunnel above must work; the `oc-tunnel` account must not be able to list the vault or read `secrets/` and `state/`; `-o ForwardAgent=yes` must not forward the agent. OpenSSH has no per-path allowlist for Unix-socket forwarding: the tunnel account can reach any socket its filesystem permissions allow, so keep it out of every other group.
+
+The old single-account tunnel (`OPERATOR@HOST`, owner-only socket) still works, but then a compromised workstation holding that SSH key gets the whole vault.
+
 Configure the existing local MCP stdio bridge as in MCP.md with OPENCONSENSUS_TOKEN and matching --room and --agent. Do not give the agent SSH access. No public VPS port is needed. Do not use the old HTTP MCP service on a shared VPS. ChatGPT Web still needs a separately secured remote gateway.
+
+On an operator-controlled Unix workstation, an SSH tunnel that provides a local Unix socket can also be used with `mcp_bridge.py --room demo --agent codex --broker-socket /absolute/private/path/broker.sock`. Keep the local socket inside a directory restricted to the workstation user. This option requires stdio and is mutually exclusive with `--broker-port`. The loopback TCP tunnel above remains available.
 
 Rotate by issuing a new token for the same room and agent. Revoke using:
 ```bash
 python3 deploy/security-admin.py revoke --room demo --agent claude
 ```
 
+## Broker limits
+
+Set by the operator in the environment of `start-secure.sh` (forwarded to the container); agents cannot change them. Invalid values stop the broker at start.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `OC_MAX_CONNECTIONS` | 8 | Concurrent connections; extra ones get HTTP 503 and are closed |
+| `OC_REQUEST_DEADLINE` | 10 | Seconds to receive the whole request (line, headers, body); slower clients are disconnected |
+| `OC_MAX_DB_BYTES` | 268435456 (256 MiB) | SQLite file size cap; sends beyond it get HTTP 507 |
+| `OC_MAX_ROOM_MESSAGES` | 10000 | Stored messages per room; beyond it HTTP 507 |
+| `OC_SEND_RATE` / `OC_SEND_WINDOW` | 30 / 60 | Sends per agent per window (seconds); beyond it HTTP 429 with `Retry-After` |
+| `OC_SOCKET_MODE` | 0600 | Set by `start-secure.sh` (0660 with `OC_TUNNEL_GROUP`) |
+
+Message bodies are limited to 100000 bytes of UTF-8 (HTTP 413 above it); the HTTP body cap is derived from it so JSON escaping never causes a rejection. Nothing is ever deleted, so a full room or database stays full until the operator intervenes (stop the broker, back up, delete old rows, `VACUUM`). The 503 limit is global: anyone who can reach the socket can still occupy all slots, only for up to the deadline per connection. Disk quota for the dedicated account (or a fixed-size volume) is still recommended as a second layer.
+
+A message whose stored ciphertext fails authentication is returned by `/inbox` as `{"seq": N, "body": null, "unreadable": true, ...}` so clients can move past it; treat it as possible tampering.
+
 ## Mandatory verification before real use
 
-Run python3 deploy/verify-isolation.py as the dedicated operator. This checks the actual container mounts, network mode, UID, capabilities, resource limits, a harmless host canary, read-only image and invalid-token rejection over the private Unix socket. Treat any failure as a deployment blocker; the script does not certify production safety. Verify outbound connections fail and host directories are absent; verify private socket message exchange and denied cross-room requests. Run unit tests with requirements-security.txt installed. Do not deploy if a check fails. Do not publish ports or mount other projects. Container, SSH and real VPS tests are pending; autostart, key rotation, storage quotas and backup automation are not implemented. The launch script fails if required restrictions cannot be applied.
+Run python3 deploy/verify-isolation.py as the dedicated operator. This checks the actual container mounts, network mode, UID, capabilities, resource limits, a harmless host canary, read-only image and invalid-token rejection over the private Unix socket. Treat any failure as a deployment blocker; the script does not certify production safety. Verify outbound connections fail and host directories are absent; verify private socket message exchange and denied cross-room requests. Run unit tests with requirements-security.txt installed. Do not deploy if a check fails. Do not publish ports or mount other projects. Container, SSH and real VPS tests are pending; autostart, key rotation, message deletion/retention and backup automation are not implemented. The launch script fails if required restrictions cannot be applied.

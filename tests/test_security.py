@@ -2,10 +2,14 @@ from contextlib import closing
 import hashlib
 import json
 import secrets
+import socket
+import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from cryptography.exceptions import InvalidTag
+from mcp_bridge import BrokerClient
 from secure_broker import EncryptedStore, ScopedAPI, Denied
 
 class SecurityTests(unittest.TestCase):
@@ -49,11 +53,33 @@ class SecurityTests(unittest.TestCase):
         with closing(self.store.db()) as c, c:
             data=c.execute("SELECT body FROM messages").fetchone()[0]
             c.execute("UPDATE messages SET body=?",(data[:-1]+bytes([data[-1]^1]),))
-        with self.assertRaises(InvalidTag):
-            self.store.inbox("one","bob")
+        rows=self.store.inbox("one","bob")
+        self.assertEqual(len(rows),1)
+        self.assertTrue(rows[0]["unreadable"])
+        self.assertIsNone(rows[0]["body"])
+        self.assertEqual(rows[0]["seq"],1)
     def test_bad_token(self):
         with self.assertRaises(Denied):
             self.api.call("/agents","Bearer "+"0"*64,{"room":"one"})
+
+    @unittest.skipUnless(os.name == "posix" and hasattr(socket, "AF_UNIX"), "POSIX Unix sockets required")
+    def test_bridge_connects_to_encrypted_broker_over_unix_socket(self):
+        from secure_broker import make_server
+        path = str(self.path / "broker.sock")
+        with make_server(path, self.api) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                alice = BrokerClient("one", "alice", self.a, socket_path=path)
+                bob = BrokerClient("one", "bob", self.b, socket_path=path)
+                seq = alice.send("bob", "Revisão concluída")["seq"]
+                inbox = bob.inbox()
+                self.assertEqual(inbox["messages"][0]["body"], "Revisão concluída")
+                self.assertEqual(inbox["next_cursor"], seq)
+                self.assertEqual(bob.inbox(after=seq)["messages"], [])
+            finally:
+                server.shutdown()
+                thread.join()
 
 if __name__=="__main__":
     unittest.main()

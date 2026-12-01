@@ -1,23 +1,71 @@
 """Private Unix-socket broker with scoped tokens and AES-256-GCM."""
 import hashlib
+import io
 import json
+import math
 import os
 import secrets
 import socket
 import socketserver
 import stat
+import threading
 import time
+from collections import deque
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from openconsensus import RoomStore, ident, text
+from openconsensus import RoomStore, ident
+
+# One size limit, in bytes: the UTF-8 encoded message body.
+MAX_BODY_BYTES = 100_000
+# JSON may escape one body byte into at most 6 bytes ("\u0001"; the legacy
+# bridge also sends non-ASCII as \uXXXX), plus a small room/agent envelope.
+# The HTTP cap is derived from the body limit so it never rejects a valid body.
+MAX_REQUEST_BYTES = 6 * MAX_BODY_BYTES + 4096
+
+DEFAULTS = {
+    "max_connections": 8,          # concurrent connections, authenticated or not
+    "request_deadline": 10,        # seconds to receive request line, headers and body
+    "max_db_bytes": 256 * 2**20,   # SQLite file size cap
+    "max_room_messages": 10_000,   # stored messages per room
+    "send_rate": 30,               # sends per agent ...
+    "send_window": 60,             # ... per this many seconds
+}
+
+class Denied(Exception):
+    pass
+
+class TooLarge(ValueError):
+    pass
+
+class LimitExceeded(Exception):
+    status, message = 429, "Rate limit exceeded"
+    def __init__(self, retry_after=None):
+        super().__init__(self.message)
+        self.retry_after = retry_after
+
+class RateLimited(LimitExceeded):
+    pass
+
+class QuotaExceeded(LimitExceeded):
+    status, message = 507, "Storage quota exceeded"
+
+def body_text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Invalid text")
+    raw = value.encode("utf-8")  # lone surrogates raise UnicodeEncodeError (a ValueError)
+    if len(raw) > MAX_BODY_BYTES:
+        raise TooLarge("Message too large")
+    return raw
 
 class EncryptedStore(RoomStore):
-    def __init__(self,path,key):
+    def __init__(self,path,key,max_db_bytes=DEFAULTS["max_db_bytes"],max_room_messages=DEFAULTS["max_room_messages"]):
         if len(key)!=32:
             raise ValueError("Expected 256-bit key")
         self.cipher=AESGCM(key)
+        self.max_db_bytes,self.max_room_messages=max_db_bytes,max_room_messages
         super().__init__(path)
         with closing(self.db()) as c,c:
             c.execute("CREATE TABLE IF NOT EXISTS security_meta (id INTEGER PRIMARY KEY, verifier BLOB)")
@@ -39,13 +87,19 @@ class EncryptedStore(RoomStore):
     def aad(room,sender,recipient,seq):
         return json.dumps(["oc-v1",room,sender,recipient,seq],separators=(",",":")).encode()
     def send(self,room,sender,recipient,body):
-        ident(room); ident(sender); ident(recipient); text(body)
+        ident(room); ident(sender); ident(recipient); raw=body_text(body)
         with closing(self.db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")  # serialize quota check and insert across threads
             ids={r[0] for r in c.execute("SELECT id FROM agents WHERE room=?",(room,))}
             if sender not in ids or (recipient!="all" and recipient not in ids):
                 raise ValueError("Register participants first")
+            if c.execute("SELECT COUNT(*) FROM messages WHERE room=?",(room,)).fetchone()[0]>=self.max_room_messages:
+                raise QuotaExceeded()
+            size=c.execute("PRAGMA page_count").fetchone()[0]*c.execute("PRAGMA page_size").fetchone()[0]
+            if size+len(raw)+1024>self.max_db_bytes:  # ciphertext adds 28 bytes; row/page overhead
+                raise QuotaExceeded()
             seq=c.execute("INSERT INTO messages(room,sender,recipient,body,created) VALUES(?,?,?,?,?)",(room,sender,recipient,b"",time.time())).lastrowid
-            cipher=self.seal(body.encode(),self.aad(room,sender,recipient,seq))
+            cipher=self.seal(raw,self.aad(room,sender,recipient,seq))
             c.execute("UPDATE messages SET body=? WHERE seq=?",(cipher,seq))
         return {"seq":seq}
     def inbox(self,room,agent,after=0,limit=10):
@@ -53,15 +107,34 @@ class EncryptedStore(RoomStore):
             raise ValueError("Limit 1–10")
         rows=super().inbox(room,agent,after,limit)
         for row in rows:
-            row["body"]=self.unseal(row["body"],self.aad(room,row["sender"],row["recipient"],row["seq"])).decode()
+            try:
+                row["body"]=self.unseal(row["body"],self.aad(room,row["sender"],row["recipient"],row["seq"])).decode()
+            except (InvalidTag,ValueError):
+                # Tampered or corrupt row: keep seq so the client can advance its cursor.
+                row["body"]=None
+                row["unreadable"]=True
         return rows
 
-class Denied(Exception):
-    pass
+class RateLimiter:
+    """Sliding-window counter per authenticated identity (bounded by the registry)."""
+    def __init__(self,limit,window,clock=time.monotonic):
+        self.limit,self.window,self.clock=limit,window,clock
+        self.events={}
+        self.lock=threading.Lock()
+    def check(self,key):
+        now=self.clock()
+        with self.lock:
+            q=self.events.setdefault(key,deque())
+            while q and q[0]<=now-self.window:
+                q.popleft()
+            if len(q)>=self.limit:
+                raise RateLimited(max(1,math.ceil(q[0]+self.window-now)))
+            q.append(now)
 
 class ScopedAPI:
-    def __init__(self,store,registry):
+    def __init__(self,store,registry,send_rate=DEFAULTS["send_rate"],send_window=DEFAULTS["send_window"]):
         self.store,self.registry=store,Path(registry)
+        self.limiter=RateLimiter(send_rate,send_window)
     def identity(self,auth):
         if not auth.startswith("Bearer "):
             raise Denied()
@@ -86,13 +159,29 @@ class ScopedAPI:
         field,allowed,method=routes[route]
         if set(data)-allowed or (field and data.get(field)!=agent):
             raise Denied()
+        if route=="/send":
+            self.limiter.check((room,agent))
         return method(**data)
 
-def handler(api):
+class _DeadlineReader(io.RawIOBase):
+    """Socket reader enforcing one absolute deadline for the whole request."""
+    def __init__(self,sock,deadline):
+        self.sock,self.deadline=sock,deadline
+    def readable(self):
+        return True
+    def readinto(self,buffer):
+        remaining=self.deadline-time.monotonic()
+        if remaining<=0:
+            raise TimeoutError("Request deadline exceeded")
+        self.sock.settimeout(remaining)
+        return self.sock.recv_into(buffer)
+
+def handler(api,deadline=DEFAULTS["request_deadline"]):
     class H(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
-            self.connection.settimeout(10)
+            self.rfile.close()  # replace the plain makefile() reader
+            self.rfile=io.BufferedReader(_DeadlineReader(self.connection,time.monotonic()+deadline))
         def log_message(self,*args):
             pass
         def do_POST(self):
@@ -100,28 +189,103 @@ def handler(api):
                 auth=self.headers.get("Authorization","")
                 api.identity(auth)
                 size=int(self.headers.get("Content-Length","0"))
-                if self.headers.get("Transfer-Encoding") or not 0<size<=150000:
+                if self.headers.get("Transfer-Encoding") or size<=0:
                     raise ValueError("Invalid request")
-                self.out(200,api.call(self.path,auth,json.loads(self.rfile.read(size))))
+                if size>MAX_REQUEST_BYTES:
+                    raise TooLarge("Request too large")
+                data=json.loads(self.rfile.read(size))
+                self.out(200,api.call(self.path,auth,data))
+            except TimeoutError:
+                raise  # deadline hit: drop the connection without a response
             except Denied:
                 self.out(403,{"error":"Access denied"})
+            except TooLarge:
+                self.out(413,{"error":"Message too large"})
+            except LimitExceeded as e:
+                self.out(e.status,{"error":e.message},e.retry_after)
             except (ValueError,TypeError,KeyError):
                 self.out(400,{"error":"Invalid request"})
             except Exception:
                 self.out(500,{"error":"Request failed"})
-        def out(self,status,obj):
+        def out(self,status,obj,retry_after=None):
+            self.connection.settimeout(5)
             raw=json.dumps(obj,ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",str(len(raw)))
             self.send_header("Cache-Control","no-store")
             self.send_header("Connection","close")
+            if retry_after:
+                self.send_header("Retry-After",str(retry_after))
             self.end_headers()
             self.wfile.write(raw)
     return H
 
+_BUSY_BODY=b'{"error":"Broker busy"}'
+BUSY=(b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: "
+      +str(len(_BUSY_BODY)).encode()+b"\r\nConnection: close\r\n\r\n"+_BUSY_BODY)
+
+if hasattr(socketserver,"UnixStreamServer"):
+    class SecureServer(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):
+        """One thread per connection, at most max_connections at a time."""
+        daemon_threads=True
+        def __init__(self,path,handler_class,max_connections=DEFAULTS["max_connections"]):
+            self.slots=threading.BoundedSemaphore(max_connections)
+            super().__init__(path,handler_class)
+        def process_request(self,request,client_address):
+            if not self.slots.acquire(blocking=False):
+                try:
+                    request.setblocking(False)
+                    request.send(BUSY)
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request,client_address)
+            except BaseException:
+                self.slots.release()
+                raise
+        def process_request_thread(self,request,client_address):
+            try:
+                super().process_request_thread(request,client_address)
+            finally:
+                self.slots.release()
+
+def make_server(path,api,max_connections=DEFAULTS["max_connections"],deadline=DEFAULTS["request_deadline"],socket_mode=0o600):
+    if socket_mode not in (0o600,0o660):
+        raise ValueError("Socket mode must be 0600 or 0660")
+    server=SecureServer(str(path),handler(api,deadline),max_connections)
+    os.chmod(path,socket_mode)
+    return server
+
+def settings_from_env(environ):
+    """Operator settings; environment of the broker process only, never agent input."""
+    def number(name,default):
+        raw=environ.get(name,"").strip()
+        if not raw:
+            return default
+        try:
+            value=int(raw)
+        except ValueError:
+            raise SystemExit(name+" must be a positive integer") from None
+        if value<1:
+            raise SystemExit(name+" must be a positive integer")
+        return value
+    mode=environ.get("OC_SOCKET_MODE","0600").strip()
+    if mode not in ("0600","0660"):
+        raise SystemExit("OC_SOCKET_MODE must be 0600 or 0660")
+    return {"max_connections":number("OC_MAX_CONNECTIONS",DEFAULTS["max_connections"]),
+            "request_deadline":number("OC_REQUEST_DEADLINE",DEFAULTS["request_deadline"]),
+            "max_db_bytes":number("OC_MAX_DB_BYTES",DEFAULTS["max_db_bytes"]),
+            "max_room_messages":number("OC_MAX_ROOM_MESSAGES",DEFAULTS["max_room_messages"]),
+            "send_rate":number("OC_SEND_RATE",DEFAULTS["send_rate"]),
+            "send_window":number("OC_SEND_WINDOW",DEFAULTS["send_window"]),
+            "socket_mode":int(mode,8)}
+
 def main():
     os.umask(0o077)
+    cfg=settings_from_env(os.environ)
     path=Path("/channel/broker.sock")
     if path.exists() or path.is_symlink():
         if not stat.S_ISSOCK(path.lstat().st_mode):
@@ -133,10 +297,9 @@ def main():
                 path.unlink()
             else:
                 raise RuntimeError("Broker already active")
-    store=EncryptedStore("/state/secure.sqlite3",Path("/secrets/data.key").read_bytes())
-    api=ScopedAPI(store,"/secrets/agents.json")
-    with socketserver.UnixStreamServer(str(path),handler(api)) as server:
-        path.chmod(0o600)
+    store=EncryptedStore("/state/secure.sqlite3",Path("/secrets/data.key").read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
+    api=ScopedAPI(store,"/secrets/agents.json",cfg["send_rate"],cfg["send_window"])
+    with make_server(path,api,cfg["max_connections"],cfg["request_deadline"],cfg["socket_mode"]) as server:
         try:
             server.serve_forever()
         finally:
