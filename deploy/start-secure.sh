@@ -29,7 +29,7 @@ for name in OC_MAX_CONNECTIONS OC_REQUEST_DEADLINE OC_MAX_DB_BYTES OC_MAX_ROOM_M
   fi
 done
 podman build -f "$ROOT/deploy/Containerfile.secure" -t localhost/openconsensus-secure:preview "$ROOT"
-podman run -d --name openconsensus-secure --pull=never \
+podman run -d --name openconsensus-secure --pull=never --init \
  --userns=keep-id --user "$(id -u):$(id -g)" \
  --network=none --http-proxy=false --read-only \
  --cap-drop=ALL --security-opt=no-new-privileges \
@@ -40,6 +40,11 @@ podman run -d --name openconsensus-secure --pull=never \
  -v "$VAULT/secrets:/secrets:ro,Z" \
  -v "$VAULT/channel:/channel:rw,Z" \
  localhost/openconsensus-secure:preview
+for _ in $(seq 1 30); do
+  if [[ -S "$SOCK" ]]; then break; fi
+  sleep 0.5
+done
+[[ -S "$SOCK" ]] || { echo "Socket not created; check podman logs openconsensus-secure"; podman stop openconsensus-secure >/dev/null || true; exit 1; }
 if [[ -n "$TUNNEL_GROUP" ]]; then
   # The group is applied here, on the host side, where the operator really is a
   # member of it. Inside the rootless container the tunnel group is not mapped.

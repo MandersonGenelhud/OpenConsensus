@@ -44,6 +44,7 @@ def check_vault_permissions(base):
     require(stat.S_ISSOCK(sock_st.st_mode) and sock_st.st_uid == os.getuid(), "broker socket owned by operator")
     base_st, base_mode = mode_of(base)
     chan_st, chan_mode = mode_of(base/"channel")
+    require(all(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() for s in (base_st,chan_st)), "vault and channel owned by operator")
     if gid is None:
         require(base_mode == 0o700 and chan_mode == 0o700 and sock_mode == 0o600, "vault, channel and socket owner-only (0700/0700/0600)")
     else:
@@ -63,6 +64,7 @@ def main():
     require(host.get("ReadonlyRootfs") is True,"read-only root filesystem")
     require(not any(v for v in (host.get("PortBindings") or {}).values()),"no published TCP ports")
     base=Path.home()/".openconsensus-vault"
+    require(host.get("PidMode") not in ("host",) and host.get("IpcMode") not in ("host",) and host.get("UTSMode") not in ("host",),"no shared host namespaces")
     expected = {
         (str(base / "state"), "/state", True),
         (str(base / "secrets"), "/secrets", False),
@@ -103,9 +105,15 @@ else:
     Path("/app/.oc-write-test").unlink()
 print(json.dumps({"nonroot":os.getuid()!=0,"caps_zero":int(status["CapEff"].strip(),16)==0,
 "no_new_privs":status["NoNewPrivs"].strip()=="1","no_host_canary":not Path(sys.argv[1]).exists(),
+"seccomp_filter":status.get("Seccomp","").strip()=="2",
+"bounded_caps_zero":int(status["CapBnd"].strip(),16)==0,
+"loopback_only":{p.name for p in Path("/sys/class/net").iterdir()}=={"lo"},
+"no_ipv4_routes":len(Path("/proc/net/route").read_text().splitlines())==1,
+"isolated_namespaces":all(os.readlink("/proc/self/ns/"+k)!=v for k,v in json.loads(sys.argv[2]).items()),
 "network_blocked":blocked,"write_blocked":write_blocked}))
 """
-        result=json.loads(command("podman","exec",NAME,"python","-c",probe,marker.name))
+        namespaces={k:os.readlink('/proc/self/ns/'+k) for k in ('pid','ipc','uts','user','net','mnt')}
+        result=json.loads(command("podman","exec",NAME,"python","-c",probe,marker.name,json.dumps(namespaces)))
         for label,value in result.items():
             require(value is True,label)
     check_vault_permissions(base)
