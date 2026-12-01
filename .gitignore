@@ -227,3 +227,9 @@ report.json
 *.sqlite3
 *.sqlite3-*
 config.local.json
+
+# Security material
+.openconsensus-vault/
+*.key
+*.db
+*.sqlite3*
