@@ -494,8 +494,10 @@ class SecurityAdminTests(unittest.TestCase):
         st = (self.vault/rel).lstat() if rel else self.vault.lstat()
         return stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
 
-    def registry(self):
-        return json.loads((self.vault/"secrets/agents.json").read_text())
+    def registry(self, part="tokens"):
+        data = json.loads((self.vault/"secrets/agents.json").read_text())
+        self.assertEqual(data["version"], 2)
+        return data[part]
 
     def test_refuses_root(self):
         if not self.root:
@@ -542,7 +544,8 @@ class SecurityAdminTests(unittest.TestCase):
         for bad in (("--room", "demo", "--agent", "all"), ("--room", "../x", "--agent", "a"), ("--room", "demo")):
             with self.subTest(bad):
                 self.assertNotEqual(self.admin("issue", *bad).returncode, 0)
-        self.assertEqual(list(self.registry().values()), [{"room": "demo", "agent": "codex"}])
+        self.assertEqual([(i["room"], i["agent"]) for i in self.registry().values()], [("demo", "codex")])
+        self.assertEqual([(i["room"], i["agent"]) for i in self.registry("revoked").values()], [("demo", "claude")])
 
     def test_loosened_permissions_are_refused(self):
         self.assertEqual(self.admin("init").returncode, 0)

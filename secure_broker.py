@@ -7,10 +7,11 @@ import os
 import secrets
 import socket
 import socketserver
+import sqlite3
 import stat
 import threading
 import time
-from collections import deque
+from collections import deque, namedtuple
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -32,6 +33,8 @@ DEFAULTS = {
     "max_room_messages": 10_000,   # stored messages per room
     "send_rate": 30,               # sends per agent ...
     "send_window": 60,             # ... per this many seconds
+    "retention_days": 0,           # delete messages older than this; 0 = keep forever
+    "retention_interval": 3600,    # seconds between retention passes
 }
 
 class Denied(Exception):
@@ -76,6 +79,12 @@ class EncryptedStore(RoomStore):
                 c.execute("INSERT INTO security_meta VALUES(1,?)",(self.seal(b"OpenConsensus",b"key-check"),))
             elif self.unseal(row[0],b"key-check")!=b"OpenConsensus":
                 raise ValueError("Wrong key")
+            # History policy: an agent reads only messages with seq > visible_from,
+            # fixed at its first registration (or reset by a registry epoch bump).
+            c.execute("CREATE TABLE IF NOT EXISTS agent_state (room TEXT NOT NULL, agent TEXT NOT NULL, "
+                      "visible_from INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room,agent))")
+            # Agents registered before this table existed keep their full history.
+            c.execute("INSERT OR IGNORE INTO agent_state(room,agent,visible_from,epoch) SELECT room,id,0,0 FROM agents")
     def seal(self,data,aad):
         nonce=secrets.token_bytes(12)
         return nonce+self.cipher.encrypt(nonce,data,aad)
@@ -95,16 +104,52 @@ class EncryptedStore(RoomStore):
                 raise ValueError("Register participants first")
             if c.execute("SELECT COUNT(*) FROM messages WHERE room=?",(room,)).fetchone()[0]>=self.max_room_messages:
                 raise QuotaExceeded()
-            size=c.execute("PRAGMA page_count").fetchone()[0]*c.execute("PRAGMA page_size").fetchone()[0]
+            # Pages on the freelist (after retention deletes) are reusable: not counted.
+            used=c.execute("PRAGMA page_count").fetchone()[0]-c.execute("PRAGMA freelist_count").fetchone()[0]
+            size=used*c.execute("PRAGMA page_size").fetchone()[0]
             if size+len(raw)+1024>self.max_db_bytes:  # ciphertext adds 28 bytes; row/page overhead
                 raise QuotaExceeded()
             seq=c.execute("INSERT INTO messages(room,sender,recipient,body,created) VALUES(?,?,?,?,?)",(room,sender,recipient,b"",time.time())).lastrowid
             cipher=self.seal(raw,self.aad(room,sender,recipient,seq))
             c.execute("UPDATE messages SET body=? WHERE seq=?",(cipher,seq))
         return {"seq":seq}
+    @staticmethod
+    def _room_max_seq_sql():
+        return "(SELECT COALESCE(MAX(seq),0) FROM messages WHERE room=?)"
+    def register(self,room,agent,capabilities,epoch=0):
+        self.check_registration(room,agent,capabilities)
+        with closing(self.db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("INSERT INTO agents VALUES(?,?,?) ON CONFLICT(room,id) DO UPDATE SET capabilities=excluded.capabilities",(room,agent,json.dumps(capabilities)))
+            # First registration only: re-registering never moves visibility backwards.
+            c.execute("INSERT OR IGNORE INTO agent_state(room,agent,visible_from,epoch) VALUES(?,?,"+self._room_max_seq_sql()+",?)",(room,agent,room,epoch))
+        return {"registered":agent}
+    def apply_epoch(self,room,agent,epoch):
+        """Operator bumped the identity's epoch (issue --reset-history): hide older history."""
+        with closing(self.db()) as c:
+            row=c.execute("SELECT epoch FROM agent_state WHERE room=? AND agent=?",(room,agent)).fetchone()
+        if row is None or row[0]>=epoch:
+            return False
+        with closing(self.db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            c.execute("UPDATE agent_state SET epoch=?, visible_from="+self._room_max_seq_sql()+" WHERE room=? AND agent=? AND epoch<?",(epoch,room,room,agent,epoch))
+        return True
+    def visible_from(self,room,agent):
+        with closing(self.db()) as c:
+            row=c.execute("SELECT visible_from FROM agent_state WHERE room=? AND agent=?",(room,agent)).fetchone()
+        return row[0] if row else 0
+    def purge_older_than(self,cutoff,room=None):
+        """Retention: delete messages created before `cutoff` (epoch seconds). Returns the count."""
+        sql,args="DELETE FROM messages WHERE created<?",[cutoff]
+        if room is not None:
+            sql+=" AND room=?"; args.append(ident(room))
+        with closing(self.db()) as c,c:
+            return c.execute(sql,args).rowcount
     def inbox(self,room,agent,after=0,limit=10):
         if type(limit) is not int or not 1<=limit<=10:
             raise ValueError("Limit 1–10")
+        if type(after) is int:
+            after=max(after,self.visible_from(room,agent))
         rows=super().inbox(room,agent,after,limit)
         for row in rows:
             try:
@@ -131,23 +176,44 @@ class RateLimiter:
                 raise RateLimited(max(1,math.ceil(q[0]+self.window-now)))
             q.append(now)
 
+Identity=namedtuple("Identity","room agent epoch revoked")
+
+def parse_registry(data):
+    """Token registry: v1 = {sha256: {room, agent[, epoch]}}; v2 adds a revocation list:
+    {"version": 2, "tokens": {...}, "revoked": {"room/agent": {room, agent, revoked_at}}}."""
+    if isinstance(data,dict) and data.get("version")==2:
+        tokens,revoked=data.get("tokens"),data.get("revoked",{})
+    else:
+        tokens,revoked=data,{}
+    if not isinstance(tokens,dict) or not isinstance(revoked,dict):
+        raise ValueError("Invalid registry")
+    return tokens,frozenset((ident(r["room"]),ident(r["agent"])) for r in revoked.values())
+
 class ScopedAPI:
     def __init__(self,store,registry,send_rate=DEFAULTS["send_rate"],send_window=DEFAULTS["send_window"]):
         self.store,self.registry=store,Path(registry)
         self.limiter=RateLimiter(send_rate,send_window)
-    def identity(self,auth):
-        if not auth.startswith("Bearer "):
+    def authenticate(self,auth):
+        if not isinstance(auth,str) or not auth.startswith("Bearer "):
             raise Denied()
         token=auth[7:]
         if len(token)!=64 or any(x not in "0123456789abcdef" for x in token):
             raise Denied()
         digest=hashlib.sha256(token.encode()).hexdigest()
-        for h,i in json.loads(self.registry.read_text()).items():
+        tokens,revoked=parse_registry(json.loads(self.registry.read_text()))
+        for h,i in tokens.items():
             if secrets.compare_digest(h,digest):
-                return ident(i["room"]),ident(i["agent"])
+                room,agent=ident(i["room"]),ident(i["agent"])
+                epoch=i.get("epoch",0)
+                if (room,agent) in revoked or type(epoch) is not int or epoch<0:
+                    raise Denied()
+                return Identity(room,agent,epoch,revoked)
         raise Denied()
-    def call(self,route,auth,data):
-        room,agent=self.identity(auth)
+    def identity(self,auth):
+        return tuple(self.authenticate(auth)[:2])
+    def call(self,route,auth,data,who=None):
+        who=who or self.authenticate(auth)
+        room,agent=who.room,who.agent
         if not isinstance(data,dict) or data.get("room")!=room:
             raise Denied()
         routes={"/register":("agent",{"room","agent","capabilities"},self.store.register),
@@ -160,8 +226,38 @@ class ScopedAPI:
         if set(data)-allowed or (field and data.get(field)!=agent):
             raise Denied()
         if route=="/send":
+            if (room,data.get("recipient")) in who.revoked:
+                raise ValueError("Recipient revoked")
             self.limiter.check((room,agent))
-        return method(**data)
+        if route=="/register":
+            return method(**data,epoch=who.epoch)
+        self.store.apply_epoch(room,agent,who.epoch)
+        result=method(**data)
+        if route=="/agents":
+            result=[a for a in result if (room,a["id"]) not in who.revoked]
+        return result
+
+class Retention(threading.Thread):
+    """Broker-side retention, so the broker stays the only database writer."""
+    def __init__(self,store,days,interval,on_purge=None,clock=time.time):
+        super().__init__(name="retention",daemon=True)
+        self.store,self.days,self.interval,self.on_purge,self.clock=store,days,interval,on_purge,clock
+        self.stopped=threading.Event()
+    def run_once(self):
+        count=self.store.purge_older_than(self.clock()-self.days*86400)
+        if self.on_purge:
+            self.on_purge(count)
+        return count
+    def run(self):
+        while not self.stopped.is_set():
+            try:
+                self.run_once()
+            except Exception as exc:  # keep serving; report the class only
+                if self.on_purge:
+                    self.on_purge(None,type(exc).__name__)
+            self.stopped.wait(self.interval)
+    def stop(self):
+        self.stopped.set()
 
 class _DeadlineReader(io.RawIOBase):
     """Socket reader enforcing one absolute deadline for the whole request."""
@@ -187,14 +283,14 @@ def handler(api,deadline=DEFAULTS["request_deadline"]):
         def do_POST(self):
             try:
                 auth=self.headers.get("Authorization","")
-                api.identity(auth)
+                who=api.authenticate(auth)
                 size=int(self.headers.get("Content-Length","0"))
                 if self.headers.get("Transfer-Encoding") or size<=0:
                     raise ValueError("Invalid request")
                 if size>MAX_REQUEST_BYTES:
                     raise TooLarge("Request too large")
                 data=json.loads(self.rfile.read(size))
-                self.out(200,api.call(self.path,auth,data))
+                self.out(200,api.call(self.path,auth,data,who))
             except TimeoutError:
                 raise  # deadline hit: drop the connection without a response
             except Denied:
@@ -205,6 +301,11 @@ def handler(api,deadline=DEFAULTS["request_deadline"]):
                 self.out(e.status,{"error":e.message},e.retry_after)
             except (ValueError,TypeError,KeyError):
                 self.out(400,{"error":"Invalid request"})
+            except sqlite3.OperationalError as e:
+                if "full" in str(e).lower():  # the fixed-size state filesystem is full
+                    self.out(QuotaExceeded.status,{"error":QuotaExceeded.message})
+                else:
+                    self.out(500,{"error":"Request failed"})
             except Exception:
                 self.out(500,{"error":"Request failed"})
         def out(self,status,obj,retry_after=None):
@@ -272,6 +373,13 @@ def settings_from_env(environ):
         if value<1:
             raise SystemExit(name+" must be a positive integer")
         return value
+    def days(name,default):
+        raw=environ.get(name,"").strip()
+        if not raw:
+            return default
+        if not raw.isdigit() or int(raw)>36500:
+            raise SystemExit(name+" must be an integer from 0 (keep forever) to 36500")
+        return int(raw)
     mode=environ.get("OC_SOCKET_MODE","0600").strip()
     if mode not in ("0600","0660"):
         raise SystemExit("OC_SOCKET_MODE must be 0600 or 0660")
@@ -281,6 +389,8 @@ def settings_from_env(environ):
             "max_room_messages":number("OC_MAX_ROOM_MESSAGES",DEFAULTS["max_room_messages"]),
             "send_rate":number("OC_SEND_RATE",DEFAULTS["send_rate"]),
             "send_window":number("OC_SEND_WINDOW",DEFAULTS["send_window"]),
+            "retention_days":days("OC_RETENTION_DAYS",DEFAULTS["retention_days"]),
+            "retention_interval":number("OC_RETENTION_INTERVAL",DEFAULTS["retention_interval"]),
             "socket_mode":int(mode,8)}
 
 def main():
@@ -299,10 +409,16 @@ def main():
                 raise RuntimeError("Broker already active")
     store=EncryptedStore("/state/secure.sqlite3",Path("/secrets/data.key").read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
     api=ScopedAPI(store,"/secrets/agents.json",cfg["send_rate"],cfg["send_window"])
+    retention=None
+    if cfg["retention_days"]:
+        retention=Retention(store,cfg["retention_days"],cfg["retention_interval"])
+        retention.start()
     with make_server(path,api,cfg["max_connections"],cfg["request_deadline"],cfg["socket_mode"]) as server:
         try:
             server.serve_forever()
         finally:
+            if retention:
+                retention.stop()
             path.unlink(missing_ok=True)
 if __name__=="__main__":
     main()

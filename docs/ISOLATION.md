@@ -82,6 +82,44 @@ Rotate by issuing a new token for the same room and agent. Revoke using:
 python3 deploy/security-admin.py revoke --room demo --agent claude
 ```
 
+## Message history, revocation and retention policy
+
+- **Visibility starts at first registration.** When an identity (room + agent)
+  calls `register` for the first time, the broker records the room's highest
+  message `seq` as that agent's `visible_from`. `/inbox` only returns messages
+  with a larger `seq` (a lower client cursor is raised to it). A newcomer
+  therefore never reads earlier broadcasts or direct messages. Re-registering
+  (e.g. to update capabilities) never moves `visible_from`.
+- **Rotation keeps history.** `security-admin.py issue` for an existing identity
+  replaces its token (the old one stops working on the next request) and keeps
+  its visibility: the same agent with a new credential. To make the new token
+  start fresh — e.g. the old token may have leaked, or a different person/model
+  now uses that identity — run `issue --reset-history`: the registry entry's
+  `epoch` is incremented and on the identity's next request the broker moves
+  `visible_from` to the room's current highest `seq`.
+- **Revocation.** `security-admin.py revoke` removes every token of the identity
+  **and** lists it under `revoked` in `secrets/agents.json` (one atomic write).
+  The broker reads the registry on every request: the identity's requests are
+  refused (even if a token record survived), it disappears from `/agents`, and
+  `send` to it is rejected with HTTP 400. Re-issuing a revoked identity
+  un-revokes it and, by default, resets its history (`--keep-history` to keep
+  the previous floor). The database is not touched by the operator tool: the
+  broker remains the only writer of the SQLite file.
+- **Retention.** `OC_RETENTION_DAYS=N` (operator environment; default `0` =
+  keep forever) makes the broker delete messages older than N days at start-up
+  and then every `OC_RETENTION_INTERVAL` seconds (default 3600). Deletion is done
+  by the broker itself (single writer, no second process touching a live SQLite
+  file). Freed pages are reused, and the DB size quota counts only pages in use,
+  so a full room or database recovers once old messages expire. Sequence
+  numbers are never reused, so client cursors stay valid. Deleted ciphertext may
+  remain in free pages until reused; run `VACUUM` offline if that matters.
+- `python3 deploy/security-admin.py list` shows active and revoked identities,
+  epochs and issue dates (never token material).
+- Registry format: version 2 (`{"version": 2, "tokens": {...}, "revoked": {...}}`).
+  The broker still accepts the old flat map; the first `issue`/`revoke` rewrites
+  it as version 2. Agents registered before this release keep `visible_from = 0`
+  (their previous full access).
+
 ## Broker limits
 
 Set by the operator in the environment of `start-secure.sh` (forwarded to the container); agents cannot change them. Invalid values stop the broker at start.
@@ -93,9 +131,11 @@ Set by the operator in the environment of `start-secure.sh` (forwarded to the co
 | `OC_MAX_DB_BYTES` | 268435456 (256 MiB) | SQLite file size cap; sends beyond it get HTTP 507 |
 | `OC_MAX_ROOM_MESSAGES` | 10000 | Stored messages per room; beyond it HTTP 507 |
 | `OC_SEND_RATE` / `OC_SEND_WINDOW` | 30 / 60 | Sends per agent per window (seconds); beyond it HTTP 429 with `Retry-After` |
+| `OC_RETENTION_DAYS` | 0 (keep forever) | Broker deletes messages older than this many days |
+| `OC_RETENTION_INTERVAL` | 3600 | Seconds between retention passes |
 | `OC_SOCKET_MODE` | 0600 | Set by `start-secure.sh` (0660 with `OC_TUNNEL_GROUP`) |
 
-Message bodies are limited to 100000 bytes of UTF-8 (HTTP 413 above it); the HTTP body cap is derived from it so JSON escaping never causes a rejection. Nothing is ever deleted, so a full room or database stays full until the operator intervenes (stop the broker, back up, delete old rows, `VACUUM`). The 503 limit is global: anyone who can reach the socket can still occupy all slots, only for up to the deadline per connection. Disk quota for the dedicated account (or a fixed-size volume) is still recommended as a second layer.
+Message bodies are limited to 100000 bytes of UTF-8 (HTTP 413 above it); the HTTP body cap is derived from it so JSON escaping never causes a rejection. Without `OC_RETENTION_DAYS` nothing is ever deleted, so a full room or database stays full until messages expire or the operator intervenes. The 503 limit is global: anyone who can reach the socket can still occupy all slots, only for up to the deadline per connection. Disk quota for the dedicated account (or a fixed-size volume) is still recommended as a second layer.
 
 A message whose stored ciphertext fails authentication is returned by `/inbox` as `{"seq": N, "body": null, "unreadable": true, ...}` so clients can move past it; treat it as possible tampering.
 
