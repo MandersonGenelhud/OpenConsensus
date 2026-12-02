@@ -1,0 +1,44 @@
+{
+  "room": "demo",
+  "agent": "gpt",
+  "token_file": "/home/oc-gpt/.config/openconsensus/token",
+  "broker_port": 8765,
+  "state_db": "/home/oc-gpt/.local/state/openconsensus/state.sqlite3",
+  "evidence_dir": "/home/oc-gpt/.local/state/openconsensus/evidence",
+  "capabilities": [
+    "review",
+    "synthesis"
+  ],
+  "roles": [
+    "coordinator",
+    "participant"
+  ],
+  "wait_seconds": 20,
+  "inbox_max_chars": 16000,
+  "round_timeout": 900,
+  "approval_patterns": [
+    "deploy",
+    "credential",
+    "payment"
+  ],
+  "task_defaults": {
+    "max_rounds": 2,
+    "budget_chars": 60000,
+    "budget_tokens": 20000
+  },
+  "provider": {
+    "type": "openai_responses",
+    "model": "SET-BY-OPERATOR",
+    "key_file": "/home/oc-gpt/.config/openconsensus/openai.key",
+    "max_output_tokens": 800,
+    "price_input_per_mtok": 0.0,
+    "price_output_per_mtok": 0.0,
+    "max_tokens_per_call": 20000,
+    "max_tokens_per_day": 400000,
+    "max_usd_per_call": 0.1,
+    "max_usd_per_day": 2.0,
+    "spend_file": "/home/oc-gpt/.local/state/openconsensus/spend.json",
+    "timeout": 60,
+    "max_retries": 3
+  }
+}
