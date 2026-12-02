@@ -26,6 +26,8 @@ MAX_BODY_BYTES = 100_000
 # bridge also sends non-ASCII as \uXXXX), plus a small room/agent envelope.
 # The HTTP cap is derived from the body limit so it never rejects a valid body.
 MAX_REQUEST_BYTES = 6 * MAX_BODY_BYTES + 4096
+# Plaintext and AAD of the key-check verifier stored in security_meta.
+KEY_CHECK = (b"OpenConsensus", b"key-check")
 
 DEFAULTS = {
     "max_connections": 8,          # concurrent connections, authenticated or not
@@ -77,8 +79,8 @@ class EncryptedStore(RoomStore):
             if row is None:
                 if c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]:
                     raise ValueError("Refusing legacy plaintext database")
-                c.execute("INSERT INTO security_meta VALUES(1,?)",(self.seal(b"OpenConsensus",b"key-check"),))
-            elif self.unseal(row[0],b"key-check")!=b"OpenConsensus":
+                c.execute("INSERT INTO security_meta VALUES(1,?)",(self.seal(*KEY_CHECK),))
+            elif self.unseal(row[0],KEY_CHECK[1])!=KEY_CHECK[0]:
                 raise ValueError("Wrong key")
             # History policy: an agent reads only messages with seq > visible_from,
             # fixed at its first registration (or reset by a registry epoch bump).
@@ -160,6 +162,71 @@ class EncryptedStore(RoomStore):
                 row["body"]=None
                 row["unreadable"]=True
         return rows
+
+def _ro(path):
+    from urllib.parse import quote
+    path=Path(path)
+    if not path.is_file():
+        raise FileNotFoundError("No database at "+str(path))
+    return sqlite3.connect("file:"+quote(path.resolve().as_posix())+"?mode=ro",uri=True,timeout=10)
+
+def verify_key(path,key):
+    """True if `key` opens the database at `path` (key-check verifier). Read-only."""
+    if len(key)!=32:
+        return False
+    with closing(_ro(path)) as c:
+        row=c.execute("SELECT verifier FROM security_meta WHERE id=1").fetchone()
+    if row is None or not isinstance(row[0],bytes) or len(row[0])<28:
+        return False
+    try:
+        return AESGCM(key).decrypt(row[0][:12],row[0][12:],KEY_CHECK[1])==KEY_CHECK[0]
+    except InvalidTag:
+        return False
+
+def rekey_database(path,old_key,new_key):
+    """Re-encrypt every message body and the verifier of the database at `path`
+    (a private working copy, not the live file) from old_key to new_key, in one
+    transaction. AAD (room, sender, recipient, seq) is unchanged. Rows that do
+    not authenticate under old_key are left as they are (they stay unreadable).
+    Returns (reencrypted, unreadable)."""
+    if not verify_key(path,old_key):
+        raise ValueError("Wrong key")
+    old,new=AESGCM(old_key),AESGCM(new_key)
+    def seal(data,aad):
+        nonce=secrets.token_bytes(12)
+        return nonce+new.encrypt(nonce,data,aad)
+    done=bad=0
+    with closing(sqlite3.connect(path,timeout=10)) as c,c:
+        c.execute("BEGIN IMMEDIATE")
+        rows=c.execute("SELECT seq,room,sender,recipient,body FROM messages").fetchall()
+        for seq,room,sender,recipient,body in rows:
+            aad=EncryptedStore.aad(room,sender,recipient,seq)
+            try:
+                if not isinstance(body,bytes) or len(body)<28:
+                    raise InvalidTag()
+                plain=old.decrypt(body[:12],body[12:],aad)
+            except InvalidTag:
+                bad+=1
+                continue
+            c.execute("UPDATE messages SET body=? WHERE seq=?",(seal(plain,aad),seq))
+            done+=1
+        c.execute("UPDATE security_meta SET verifier=? WHERE id=1",(seal(*KEY_CHECK),))
+    return done,bad
+
+def count_readable(path,key):
+    """(readable, unreadable) message bodies under `key`. Read-only."""
+    cipher=AESGCM(key)
+    ok=bad=0
+    with closing(_ro(path)) as c:
+        for seq,room,sender,recipient,body in c.execute("SELECT seq,room,sender,recipient,body FROM messages"):
+            try:
+                if not isinstance(body,bytes) or len(body)<28:
+                    raise InvalidTag()
+                cipher.decrypt(body[:12],body[12:],EncryptedStore.aad(room,sender,recipient,seq))
+                ok+=1
+            except InvalidTag:
+                bad+=1
+    return ok,bad
 
 class RateLimiter:
     """Sliding-window counter per authenticated identity (bounded by the registry)."""
@@ -464,10 +531,8 @@ def settings_from_env(environ):
             "audit":audit,
             "socket_mode":int(mode,8)}
 
-def main():
-    os.umask(0o077)
-    cfg=settings_from_env(os.environ)
-    path=Path("/channel/broker.sock")
+def prepare_socket(path):
+    """Remove a stale socket left by a crash; refuse if a broker still answers."""
     if path.exists() or path.is_symlink():
         if not stat.S_ISSOCK(path.lstat().st_mode):
             raise RuntimeError("Invalid socket path")
@@ -478,28 +543,60 @@ def main():
                 path.unlink()
             else:
                 raise RuntimeError("Broker already active")
+
+def serve(socket_path,db_path,key_path,registry_path,cfg,audit_path=None):
+    """Run until SIGTERM/SIGINT, then shut down cleanly: stop accepting, let
+    in-flight requests finish (bounded by the request deadline), unlink the
+    socket. Python may run as PID 1 in the container, where signals without a
+    handler are ignored, so the handlers are always installed."""
+    import signal
+    socket_path=Path(socket_path)
     if cfg["audit"]=="file":
-        audit=AuditLog.to_file("/state/audit.log")
+        audit=AuditLog.to_file(audit_path)
     elif cfg["audit"]=="stderr":
         audit=AuditLog.to_stream(sys.stderr)
     else:
         audit=NO_AUDIT
-    store=EncryptedStore("/state/secure.sqlite3",Path("/secrets/data.key").read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
-    api=ScopedAPI(store,"/secrets/agents.json",cfg["send_rate"],cfg["send_window"])
+    prepare_socket(socket_path)
+    store=EncryptedStore(db_path,Path(key_path).read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
+    api=ScopedAPI(store,registry_path,cfg["send_rate"],cfg["send_window"])
     retention=None
     if cfg["retention_days"]:
         retention=Retention(store,cfg["retention_days"],cfg["retention_interval"],
                             on_purge=lambda n,error=None:audit.record("retention",count=n,error=error,days=cfg["retention_days"]))
-        retention.start()
+    server=make_server(socket_path,api,cfg["max_connections"],cfg["request_deadline"],cfg["socket_mode"],audit)
+    received=[]
+    def stop(signum,frame):
+        received.append(signum)
+        # shutdown() waits for serve_forever() to return: never call it on this thread.
+        threading.Thread(target=server.shutdown,daemon=True).start()
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM,stop)
+        signal.signal(signal.SIGINT,stop)
     audit.record("start",retention_days=cfg["retention_days"])
-    with make_server(path,api,cfg["max_connections"],cfg["request_deadline"],cfg["socket_mode"],audit) as server:
-        try:
-            server.serve_forever()
-        finally:
-            if retention:
-                retention.stop()
-            path.unlink(missing_ok=True)
-            audit.record("stop")
-            audit.close()
+    if retention:
+        retention.start()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()  # no new connections from here on
+        socket_path.unlink(missing_ok=True)
+        if retention:
+            retention.stop()
+        deadline=time.monotonic()+cfg["request_deadline"]+5
+        drained=0
+        for _ in range(cfg["max_connections"]):  # wait for in-flight handlers
+            if server.slots.acquire(timeout=max(0,deadline-time.monotonic())):
+                drained+=1
+        audit.record("stop",signal=received[0] if received else None,
+                     unfinished=cfg["max_connections"]-drained or None)
+        audit.close()
+
+def main():
+    os.umask(0o077)
+    cfg=settings_from_env(os.environ)
+    serve("/channel/broker.sock","/state/secure.sqlite3","/secrets/data.key","/secrets/agents.json",
+          cfg,"/state/audit.log")
+
 if __name__=="__main__":
     main()

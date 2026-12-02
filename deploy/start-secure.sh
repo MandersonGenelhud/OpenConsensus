@@ -42,6 +42,7 @@ podman run -d --name openconsensus-secure --pull=never \
  --network=none --http-proxy=false --read-only \
  --cap-drop=ALL --security-opt=no-new-privileges \
  --pids-limit=64 --memory=256m --cpus=1 \
+ --restart=on-failure \
  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
  "${ENV_ARGS[@]}" \
  -v "$VAULT/state:/state:rw,Z" \
@@ -51,13 +52,7 @@ podman run -d --name openconsensus-secure --pull=never \
 if [[ -n "$TUNNEL_GROUP" ]]; then
   # The group is applied here, on the host side, where the operator really is a
   # member of it. Inside the rootless container the tunnel group is not mapped.
-  for _ in $(seq 1 20); do
-    if [[ -S "$SOCK" ]]; then break; fi
-    sleep 0.5
-  done
-  [[ -S "$SOCK" ]] || { echo "Socket not created; check podman logs openconsensus-secure"; exit 1; }
-  chgrp "$TUNNEL_GROUP" "$SOCK"
-  chmod 0660 "$SOCK"
-  echo "Socket shared with group $TUNNEL_GROUP (0660). After any broker restart, run deploy/verify-isolation.py again."
+  bash "$ROOT/deploy/socket-group.sh" "$SOCK" "$TUNNEL_GROUP"
+  echo "After any broker restart, run deploy/verify-isolation.py again."
 fi
 echo "Check podman logs openconsensus-secure. Private socket: $SOCK"

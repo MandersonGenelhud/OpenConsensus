@@ -283,3 +283,119 @@ can speak as Codex. On the workstation:
   or pipe `security-admin.py issue` output over SSH straight into it.
 - If both agents must run under one OS user, they can read each other's token:
   treat them as one trust domain, and give them different rooms if that matters.
+
+## 6. Backup and restore
+
+`backup` is safe while the broker runs: it copies the database with the SQLite
+online backup API from a read-only connection (one step under a read lock, so
+the copy is a consistent snapshot; the broker's writes wait up to its 10 s busy
+timeout), runs `PRAGMA integrity_check` on the copy, and adds the token registry
+and a manifest (creation time, message count, SHA-256 of each file, and a
+non-secret key id to match key backups). The key is **not** included:
+
+```bash
+python3 deploy/security-admin.py backup --dest /path/outside/the/vault
+python3 deploy/security-admin.py backup-key --dest /media/offline-key-store   # separately, rarely
+```
+`backup --include-key` puts `data.key` into the same directory and prints a
+warning: whoever gets that directory can read every message. Everything is
+written 0600 / directories 0700. A destination inside the vault is refused. The
+registry in a backup contains token **hashes** and identities: still treat it as
+sensitive. Copy backups off the host (e.g. `rsync` from the workstation through
+your own admin SSH account, never the tunnel account).
+
+Restore (broker **stopped**: `systemctl --user stop openconsensus-secure` or
+`podman stop openconsensus-secure`; the command refuses while the socket answers
+or Podman reports the container running):
+```bash
+python3 deploy/security-admin.py restore --from /backups/openconsensus-backup-20261201T210000Z
+python3 deploy/security-admin.py restore --from DIR --key /media/offline-key-store/openconsensus-key-ID-TIME.key
+python3 deploy/security-admin.py restore --from DIR --keep-registry   # keep current tokens
+```
+It verifies the manifest hashes, then checks that the key (current one, or
+`--key`) opens the backup through the key-check verifier — on failure nothing
+changes. It copies to a temporary file, checks integrity and the key again, keeps
+the previous database (and journal files), registry and key as
+`*.pre-restore-<UTC>`, and swaps with `os.replace`. Disaster recovery on a new
+host: `security-admin.py init` (creates an unused key), then `restore --from DIR
+--key KEYFILE`. Delete the `*.pre-restore-*` files once the broker works; they
+use space on the fixed-size state filesystem.
+
+`restore`, `rotate-key` and `check-key` need the `cryptography` package for the
+key check. If the host Python lacks it:
+`python3 -m venv ~/.oc-admin && ~/.oc-admin/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-security.lock`
+and run `~/.oc-admin/bin/python deploy/security-admin.py ...`.
+`backup`/`backup-key` need only the standard library.
+
+## 7. Key rotation (offline)
+
+```bash
+systemctl --user stop openconsensus-secure        # or podman stop openconsensus-secure
+python3 deploy/security-admin.py backup --dest /backups      # recommended first
+python3 deploy/security-admin.py rotate-key
+systemctl --user start openconsensus-secure
+python3 deploy/security-admin.py check-key
+```
+`rotate-key` refuses while the broker runs, checks the current key opens the
+database, copies it (backup API) to a hidden working file, re-encrypts every
+message body and the verifier with a fresh 256-bit key in one transaction (AAD —
+room, sender, recipient, seq — is unchanged; rows that already failed
+authentication are left as they are and stay "unreadable"), and verifies the
+copy (verifier + every re-encrypted body). Only then it writes the rollback key
+`secrets/data.key.pre-rotate-<UTC>` and `secrets/data.key.new`, renames the old
+database to `state/secure.sqlite3.pre-rotate-<UTC>`, moves the new database and
+key into place, and verifies all three files again.
+
+Rollback: stop the broker, `mv state/secure.sqlite3.pre-rotate-T state/secure.sqlite3`,
+`mv secrets/data.key.pre-rotate-T secrets/data.key`. **Recovery after an
+interruption** (power loss between the renames; the broker then fails with
+"Wrong key"): `check-key --key secrets/data.key.new` — if it says OK,
+`mv secrets/data.key.new secrets/data.key`. Backups taken before the rotation
+need the old key; keep it with them or re-take backups. Delete the
+`pre-rotate` files (they hold the old key and old ciphertext) once satisfied.
+Tokens are unaffected by key rotation.
+
+## 8. Restart and autostart
+
+The broker handles SIGTERM/SIGINT: it stops accepting connections, lets
+in-flight requests finish (bounded by `OC_REQUEST_DEADLINE` + 5 s), unlinks the
+socket, writes a `stop` audit record and exits 0. (Python runs as PID 1 in the
+container, where signals without a handler are ignored — hence an explicit
+handler rather than `--init`, which would need `catatonit` on the host.)
+`start-secure.sh` now passes `--restart=on-failure` (restart after a crash
+while the host is up). For start at boot, generate a user unit with the same
+flags as `start-secure.sh`:
+
+```bash
+python3 deploy/security-admin.py unit                     # prints; auto-selects the kind
+python3 deploy/security-admin.py unit --install           # writes it
+# with the tunnel group: add --tunnel-group oc-tunnel (adds an ExecStartPost that chgrps the socket)
+```
+- Podman ≥ 4.4: a **Quadlet** file `~/.config/containers/systemd/openconsensus-secure.container`
+  (`Network=none`, `ReadOnly=true`, `DropCapability=all`, `NoNewPrivileges=true`,
+  the same tmpfs, volumes and environment; flags whose Quadlet key names changed
+  between 4.4 and 5.x — `--userns=keep-id`, `--pull=never`, `--http-proxy=false`,
+  `--pids-limit`, `--memory`, `--cpus` — go through `PodmanArgs=`), with
+  `Restart=on-failure`. Then `systemctl --user daemon-reload && systemctl --user start openconsensus-secure`.
+  Check the generated service with `/usr/libexec/podman/quadlet -dryrun -user`.
+- Older Podman: a plain **systemd user unit** `~/.config/systemd/user/openconsensus-secure.service`
+  running `podman run --rm --replace --sdnotify=conmon --cidfile=...` with the
+  identical flags (the `podman generate systemd --new` pattern), `Type=notify`,
+  `Restart=on-failure`; then `systemctl --user enable --now openconsensus-secure`.
+- Both carry `AssertPathIsMountPoint=` for the state directory (omitted when
+  generated with `OC_REQUIRE_STATE_MOUNT=0`) and `TimeoutStopSec=30`. OC_*
+  limits set in the environment when you run `unit` are written into the unit.
+- Build the image first (`deploy/start-secure.sh` builds it), then remove the
+  manually started container (`podman stop openconsensus-secure && podman rm openconsensus-secure`)
+  before starting the unit. A unit test checks that the generated flags equal
+  those in `start-secure.sh` (minus `--restart`, which systemd replaces).
+- **(admin, root)** once: `loginctl enable-linger OPERATOR`, so the user manager
+  runs without an open session and starts the unit at boot.
+
+**Validate on host:** `systemctl --user status openconsensus-secure`;
+`podman inspect openconsensus-secure --format '{{index .Config.Labels "PODMAN_SYSTEMD_UNIT"}}'`;
+`systemctl --user kill --signal=KILL openconsensus-secure` → it comes back
+(Restart=on-failure); `systemctl --user stop openconsensus-secure` → exits within
+seconds and `~/.openconsensus-vault/channel/broker.sock` is gone; reboot → it
+runs; after each start run `python3 deploy/verify-isolation.py` (also checks the
+socket group after a restart, which was not verified in a real container).
