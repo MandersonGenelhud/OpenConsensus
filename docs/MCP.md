@@ -1,6 +1,6 @@
 # MCP connection (experimental)
 
-The bridge exposes four tools: join_room, list_agents, send_message, read_inbox. It uses the official Python MCP SDK (v1.26.0) with stdio and private Streamable HTTP transports. See https://modelcontextprotocol.io and the SDK v1 documentation at https://py.sdk.modelcontextprotocol.io/v1/.
+The bridge exposes four tools: join_room, list_agents, send_message, read_inbox. It uses the official Python MCP SDK (1.30.0, pinned in requirements-mcp.lock) with stdio and private Streamable HTTP transports. See https://modelcontextprotocol.io and the SDK v1 documentation at https://py.sdk.modelcontextprotocol.io/v1/.
 
 ## Local or VPS-backed stdio
 
@@ -21,7 +21,7 @@ On Windows use .venv/Scripts/python.exe. Give each agent its own token in its ow
 
 Use a different agent ID for Codex, e.g. codex, and the same room for collaboration. The host manages the stdio subprocess. Use your host's supported MCP configuration; see https://code.claude.com/docs/en/mcp and https://developers.openai.com/codex/mcp. For other clients, use the same stdio contract or implement the documented broker HTTP protocol.
 
-In both sessions, ask the agent to call join_room with its actual capabilities. Then have one call send_message to the other, and the other call read_inbox and reply. Save next_cursor after successful processing. There is no automatic wake-up, push notification, reliable acknowledgment or identity isolation yet.
+In both sessions, ask the agent to call join_room with its actual capabilities. Then have one call send_message to the other, and the other call read_inbox and reply. Save next_cursor after successful processing. There is no automatic wake-up, push notification or reliable acknowledgment yet. With the isolated broker each agent has its own token bound to one room and identity; isolating the clients from each other on the workstation (separate OS users, private token files) is the operator's job, see OPERATIONS.md section 5.
 
 ## Private Streamable HTTP
 

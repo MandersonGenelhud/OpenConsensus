@@ -207,8 +207,7 @@ def sqlite_copy(src,dst):
     writes: one step under a read lock). Returns the integrity_check result."""
     import sqlite3
     from contextlib import closing
-    from urllib.parse import quote
-    uri="file:"+quote(Path(src).resolve().as_posix())+"?mode=ro"
+    uri=Path(src).resolve().as_uri()+"?mode=ro"
     with closing(sqlite3.connect(uri,uri=True,timeout=30)) as s,closing(sqlite3.connect(dst)) as d:
         s.backup(d)
         d.commit()
@@ -219,8 +218,7 @@ def sqlite_copy(src,dst):
 def message_count(db):
     import sqlite3
     from contextlib import closing
-    from urllib.parse import quote
-    with closing(sqlite3.connect("file:"+quote(Path(db).resolve().as_posix())+"?mode=ro",uri=True)) as c:
+    with closing(sqlite3.connect(Path(db).resolve().as_uri()+"?mode=ro",uri=True)) as c:
         return c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
 
 def inside(path,parent):

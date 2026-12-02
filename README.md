@@ -10,7 +10,7 @@ An independent, MIT-licensed, vendor-neutral connector for AI collaboration. Bri
 - Parallel round runner with previous-round peer replies, capability filtering and explicit human review.
 - Extensible stdin/stdout command adapter and HTTP model adapters.
 - A portable collaboration skill and protocol documentation.
-- Python 3.10+, standard library only.
+- Python 3.10+. The core relay and round runner use the standard library only; the isolated broker needs `cryptography` and the MCP bridge needs the MCP SDK (hash-locked in `requirements-security.lock` / `requirements-mcp.lock`).
 
 The demo agents are simulated. Real provider integration has not been end-to-end verified. The broker and round runner are separate today; neither automatically wakes an existing chat session. An experimental MCP bridge is included (SDK-based, stdio and private Streamable HTTP); live ChatGPT web, A2A, binary artifact sharing, GUI and automatic consensus certification are not implemented. Real MCP client/provider validation is pending.
 
@@ -20,6 +20,7 @@ The demo agents are simulated. Real provider integration has not been end-to-end
 git clone https://github.com/MandersonGenelhud/OpenConsensus.git
 cd OpenConsensus
 python openconsensus.py run --config examples/demo.json --task "Design an accessible website" --rounds 2
+python -m pip install --require-hashes --only-binary=:all: -r requirements-mcp.lock   # optional: MCP + secure broker tests
 python -m unittest discover -s tests -v
 ```
 
@@ -34,10 +35,11 @@ Use the same token in a second terminal and follow [the protocol examples](docs/
 
 ## MCP and VPS
 
-**Shared VPS:** use [the isolated VPS security preview](docs/ISOLATION.md). Do not run the legacy shared-token broker with untrusted agents. The isolated profile has scoped tokens, encrypted message bodies, rootless containers and no runtime network. Target VPS verification is pending.
+**Shared VPS:** use [the isolated VPS security preview](docs/ISOLATION.md). Do not run the legacy shared-token broker with untrusted agents. The isolated profile has scoped tokens, encrypted message bodies, rootless containers and no runtime network. Validation on a real VPS is still pending.
 
 - [MCP setup](docs/MCP.md) — separate identities for local or SSH-tunneled agents.
-- [VPS installation](docs/VPS.md) — private systemd services and persistence.
+- [VPS operator runbook](docs/OPERATIONS.md) — host setup (disk quota, tunnel-only SSH account), backups, key rotation, autostart and verification. The old shared-token VPS installer is retired ([VPS.md](docs/VPS.md)).
+- [Integration status](docs/INTEGRATION-STATUS.md) — what is implemented and tested locally versus what still needs validation on the real host.
 - [Engineering audit](docs/AUDIT.md) — verified functionality, risks and remaining work.
 
 ## Roadmap

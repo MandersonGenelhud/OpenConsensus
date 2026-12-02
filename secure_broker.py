@@ -163,12 +163,15 @@ class EncryptedStore(RoomStore):
                 row["unreadable"]=True
         return rows
 
+def ro_uri(path):
+    """Read-only SQLite URI (percent-encoded; file:///C:/... on Windows)."""
+    return Path(path).resolve().as_uri()+"?mode=ro"
+
 def _ro(path):
-    from urllib.parse import quote
     path=Path(path)
     if not path.is_file():
         raise FileNotFoundError("No database at "+str(path))
-    return sqlite3.connect("file:"+quote(path.resolve().as_posix())+"?mode=ro",uri=True,timeout=10)
+    return sqlite3.connect(ro_uri(path),uri=True,timeout=10)
 
 def verify_key(path,key):
     """True if `key` opens the database at `path` (key-check verifier). Read-only."""
