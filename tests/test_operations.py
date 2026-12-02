@@ -272,12 +272,12 @@ class UnitGenerationTests(unittest.TestCase):
                               "--security-opt=no-new-privileges"}
         for key in ("User=1000", "Group=1000", "Network=none", "ReadOnly=true", "DropCapability=all",
                     "NoNewPrivileges=true", "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
-                    "Volume=%s/state:/state:rw,Z" % self.VAULT, "Volume=%s/secrets:/secrets:ro,Z" % self.VAULT,
-                    "Volume=%s/channel:/channel:rw,Z" % self.VAULT, "Environment=OC_SOCKET_MODE=0660",
+                    "Volume=%s/state:/state:rw,Z,nosuid,nodev,noexec" % self.VAULT, "Volume=%s/secrets:/secrets:ro,Z,nosuid,nodev,noexec" % self.VAULT,
+                    "Volume=%s/channel:/channel:rw,Z,nosuid,nodev,noexec" % self.VAULT, "Environment=OC_SOCKET_MODE=0660",
                     "Image=localhost/openconsensus-secure:preview", "Restart=on-failure"):
             self.assertIn(key + "\n", unit)
         mapped |= {"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m"} | {
-            "--volume=%s/%s" % (self.VAULT, v) for v in ("state:/state:rw,Z", "secrets:/secrets:ro,Z", "channel:/channel:rw,Z")}
+            "--volume=%s/%s" % (self.VAULT, v) for v in ("state:/state:rw,Z,nosuid,nodev,noexec", "secrets:/secrets:ro,Z,nosuid,nodev,noexec", "channel:/channel:rw,Z,nosuid,nodev,noexec")}
         self.assertEqual(self.start_secure_flags(), mapped)
         self.assertIn("ExecStartPost=/bin/bash /opt/oc/deploy/socket-group.sh %s/channel/broker.sock oc-tunnel" % self.VAULT, unit)
         no_mount = self.admin.render_quadlet(self.VAULT, 1000, 1000, env, None, False)

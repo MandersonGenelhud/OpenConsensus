@@ -393,8 +393,8 @@ def run_flags(vault,uid,gid,env):
            "--read-only","--cap-drop=ALL","--security-opt=no-new-privileges","--pids-limit=64","--memory=256m",
            "--cpus=1","--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m"]
     flags+=["--env=%s=%s"%kv for kv in env]
-    flags+=["--volume=%s/state:/state:rw,Z"%vault,"--volume=%s/secrets:/secrets:ro,Z"%vault,
-            "--volume=%s/channel:/channel:rw,Z"%vault]
+    flags+=["--volume=%s/state:/state:rw,Z,nosuid,nodev,noexec"%vault,"--volume=%s/secrets:/secrets:ro,Z,nosuid,nodev,noexec"%vault,
+            "--volume=%s/channel:/channel:rw,Z,nosuid,nodev,noexec"%vault]
     return flags
 
 def podman_version(text):
@@ -413,8 +413,8 @@ def render_quadlet(vault,uid,gid,env,group=None,require_mount=True,script=None):
     lines+=["","[Container]","ContainerName="+CONTAINER,"Image="+IMAGE,"User=%d"%uid,"Group=%d"%gid,
             "Network=none","ReadOnly=true","DropCapability=all","NoNewPrivileges=true",
             "Tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16m",
-            "Volume=%s/state:/state:rw,Z"%vault,"Volume=%s/secrets:/secrets:ro,Z"%vault,
-            "Volume=%s/channel:/channel:rw,Z"%vault]
+            "Volume=%s/state:/state:rw,Z,nosuid,nodev,noexec"%vault,"Volume=%s/secrets:/secrets:ro,Z,nosuid,nodev,noexec"%vault,
+            "Volume=%s/channel:/channel:rw,Z,nosuid,nodev,noexec"%vault]
     lines+=["Environment=%s=%s"%kv for kv in env]
     # Keys whose Quadlet spelling changed between 4.4 and 5.x go through PodmanArgs.
     lines+=["PodmanArgs=--pull=never --init --userns=keep-id --http-proxy=false --pids-limit=64 --memory=256m --cpus=1",

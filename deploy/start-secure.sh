@@ -45,9 +45,9 @@ podman run -d --name openconsensus-secure --pull=never --init \
  --restart=on-failure \
  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
  "${ENV_ARGS[@]}" \
- -v "$VAULT/state:/state:rw,Z" \
- -v "$VAULT/secrets:/secrets:ro,Z" \
- -v "$VAULT/channel:/channel:rw,Z" \
+ -v "$VAULT/state:/state:rw,Z,nosuid,nodev,noexec" \
+ -v "$VAULT/secrets:/secrets:ro,Z,nosuid,nodev,noexec" \
+ -v "$VAULT/channel:/channel:rw,Z,nosuid,nodev,noexec" \
  localhost/openconsensus-secure:preview
 for _ in $(seq 1 30); do
   if [[ -S "$SOCK" ]]; then break; fi
