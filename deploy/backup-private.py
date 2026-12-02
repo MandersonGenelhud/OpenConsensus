@@ -57,7 +57,7 @@ def snapshot(source,target):
             src.backup(dst,pages=64,progress=progress,sleep=0.05)
             if dst.execute("PRAGMA quick_check").fetchone()[0]!="ok":
                 raise ValueError("Snapshot integrity check failed")
-        with target.open("rb") as handle:
+        with target.open("r+b") as handle:
             os.fsync(handle.fileno())
     except BaseException:
         target.unlink(missing_ok=True)

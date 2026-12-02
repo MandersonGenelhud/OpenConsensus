@@ -193,6 +193,14 @@ class SecureHTTPTests(BrokerFixture):
                 status, payload, _ = self.post(route, who, data)
                 self.assertEqual((status, payload), (expected, body))
 
+    def test_denied_response_is_not_lost_to_reset(self):
+        # Regression: a 403 sent before the body was read used to race with the
+        # client's body write and could surface as BrokenPipe/ConnectionReset.
+        body = json.dumps({"room": "one", "pad": "x" * 500000}).encode()
+        for _ in range(10):
+            status, payload, _ = self.post("/agents", None, None, raw=body)
+            self.assertEqual((status, payload), (403, {"error": "Access denied"}))
+
     def test_malformed_http(self):
         ok = {"room": "one"}
         cases = [

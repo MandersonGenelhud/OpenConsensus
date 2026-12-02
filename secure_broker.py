@@ -206,6 +206,7 @@ def handler(api,deadline=DEFAULTS["request_deadline"]):
         def log_message(self,*args):
             pass
         def do_POST(self):
+            self._body_pending=True
             try:
                 auth=self.headers.get("Authorization","")
                 api.identity(auth)
@@ -214,7 +215,9 @@ def handler(api,deadline=DEFAULTS["request_deadline"]):
                     raise ValueError("Invalid request")
                 if size>MAX_REQUEST_BYTES:
                     raise TooLarge("Request too large")
-                data=json.loads(self.rfile.read(size))
+                raw_body=self.rfile.read(size)
+                self._body_pending=False
+                data=json.loads(raw_body)
                 self.out(200,api.call(self.path,auth,data))
             except TimeoutError:
                 raise  # deadline hit: drop the connection without a response
@@ -228,7 +231,30 @@ def handler(api,deadline=DEFAULTS["request_deadline"]):
                 self.out(400,{"error":"Invalid request"})
             except Exception:
                 self.out(500,{"error":"Request failed"})
+        def drain(self):
+            # A response sent while the client is still writing its body, followed by
+            # close(), makes the kernel reset the connection and the client may lose
+            # the response. Discard the declared body first (bounded size, same
+            # deadline as the request); never parse or keep it.
+            if not getattr(self,"_body_pending",False):
+                return
+            self._body_pending=False
+            try:
+                size=int(self.headers.get("Content-Length","0"))
+            except (TypeError,ValueError):
+                return
+            if self.headers.get("Transfer-Encoding") or not 0<size<=MAX_REQUEST_BYTES:
+                return
+            try:
+                while size>0:
+                    chunk=self.rfile.read(min(size,65536))
+                    if not chunk:
+                        return
+                    size-=len(chunk)
+            except (OSError,TimeoutError):
+                return
         def out(self,status,obj,retry_after=None):
+            self.drain()
             self.connection.settimeout(5)
             raw=json.dumps(obj,ensure_ascii=False).encode()
             self.send_response(status)
