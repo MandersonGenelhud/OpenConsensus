@@ -399,3 +399,31 @@ python3 deploy/security-admin.py unit --install           # writes it
 seconds and `~/.openconsensus-vault/channel/broker.sock` is gone; reboot → it
 runs; after each start run `python3 deploy/verify-isolation.py` (also checks the
 socket group after a restart, which was not verified in a real container).
+
+## 9. Verifying the Podman restrictions
+
+Run as OPERATOR after every start or restart (with `OC_TUNNEL_GROUP=oc-tunnel`
+if the socket is shared): `python3 deploy/verify-isolation.py`. Any `FAIL`
+exits 1 and is a deployment blocker. It only reads; it never prints secrets.
+
+| Area | Source | Check |
+|---|---|---|
+| Rootless, non-root | `podman info`, `id` | rootless Podman; verifier not root |
+| Inspect | `podman inspect openconsensus-secure` | running; `HostConfig.NetworkMode == none` (fallback: `NetworkSettings.Networks` empty); not `Privileged`; `ReadonlyRootfs`; no `PortBindings`/`NetworkSettings.Ports`; `EffectiveCaps == []` when the field exists (absent/null in some 4.x builds); no `CapAdd`; `SecurityOpt` without `seccomp=unconfined`, `label=disable`, `apparmor=unconfined`, and with `no-new-privileges` (either `no-new-privileges` or `no-new-privileges:true`) when the list is populated; `Config.User` = operator `uid:gid`; `UsernsMode` starts with `keep-id` when non-empty (empty in some 4.x builds: the in-container uid check covers it); `Memory` ≤ 256 MiB; `PidsLimit` ≤ 64; `NanoCpus` ≤ 1e9 or `CpuQuota` ≤ `CpuPeriod`; exactly the three bind mounts with the right `RW` (paths compared after `realpath`, so a symlinked `$HOME` works); no volumes or other mounts except a `tmpfs` at `/tmp` (listed in `Mounts` by 5.x, only in `HostConfig.Tmpfs` by 4.x), and `HostConfig.Tmpfs` only `/tmp` with `noexec,nosuid,nodev` |
+| Restart | inspect + `systemctl --user show -p Restart` | `HostConfig.RestartPolicy.Name` in on-failure/always/unless-stopped (start-secure.sh), or label `PODMAN_SYSTEMD_UNIT` (Quadlet/generated unit) whose `Restart=` is one of those. `OC_REQUIRE_RESTART_POLICY=0` downgrades to a warning |
+| Inside (via `podman exec … python -c PROBE`) | `/proc/self/status` | `Seccomp: 2`; `CapInh`, `CapPrm`, `CapEff`, `CapBnd`, `CapAmb` all zero; `NoNewPrivs: 1`; uid = operator uid, not 0 |
+| | `/sys/class/net`, `/proc/net/route`, `/proc/net/ipv6_route` | only `lo`; no IPv4 routes; IPv6 routes only via `lo` (file absent = IPv6 off = pass); a TCP connect to 192.0.2.1 fails |
+| | `/proc/self/ns/*` | cgroup, ipc, mnt, net, pid, user, uts all differ from the verifier's own; when `/proc/<State.Pid>/ns/*` is readable from the host it must match what the probe saw |
+| | `/sys/fs/cgroup/{memory.max,pids.max,cpu.max}` | ≤ 256 MiB, ≤ 64, quota/period ≤ 1 (`max` fails) |
+| | `/proc/self/mountinfo` | `/` read-only; `/secrets` ro; `/state`, `/channel` rw,nosuid,nodev; `/tmp` tmpfs noexec,nosuid,nodev; nothing else besides the runtime's `/proc*`, `/sys*`, `/dev*`, `/run`, `/var/tmp`, `/etc/{hosts,hostname,resolv.conf}`, `/run/.containerenv`; image dir not writable; a fresh canary in `$HOME` is not visible |
+| Host files | `lstat` | vault/secrets/state/channel/socket owner and modes (owner-only or tunnel-group layout); extra files in `secrets/` (e.g. `*.pre-rotate-*` keys, which are mounted into the container too) → warning |
+| Quota | `/proc/self/mountinfo`, `statvfs` | section 3 |
+| Socket | Unix socket | reachable; an invalid token gets 403 |
+
+The pure decision functions are unit-tested with fixture data shaped like
+Podman 4.x and 5.x `inspect` output and a rootless read-only container's
+`mountinfo`/`status`; field names were taken from Podman's documented inspect
+schema, not from a live 4.x/5.x host. **Validate on host**: run it on the real
+VPS and keep the output with the deployment record. If a field differs on your
+Podman version, the failing line names it; the in-container checks remain
+authoritative.
