@@ -31,7 +31,7 @@ if podman container exists openconsensus-secure; then
 fi
 # Broker limits (optional, operator environment only; defaults in secure_broker.py).
 ENV_ARGS=(-e "OC_SOCKET_MODE=$SOCKET_MODE")
-for name in OC_MAX_CONNECTIONS OC_REQUEST_DEADLINE OC_MAX_DB_BYTES OC_MAX_ROOM_MESSAGES OC_SEND_RATE OC_SEND_WINDOW OC_RETENTION_DAYS OC_RETENTION_INTERVAL OC_AUDIT; do
+for name in OC_MAX_CONNECTIONS OC_REQUEST_DEADLINE OC_MAX_DB_BYTES OC_MAX_ROOM_MESSAGES OC_SEND_RATE OC_SEND_WINDOW OC_RETENTION_DAYS OC_RETENTION_INTERVAL OC_AUDIT OC_MAX_WAITERS OC_BOARD_WRITERS; do
   if [[ -n "${!name:-}" ]]; then
     ENV_ARGS+=(-e "$name=${!name}")
   fi

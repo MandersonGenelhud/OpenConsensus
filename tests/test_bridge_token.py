@@ -146,7 +146,8 @@ class BridgeProcessTests(unittest.TestCase):
                 async with ClientSession(read, write) as session:
                     await session.initialize()
                     tools = await session.list_tools()
-                    self.assertEqual({t.name for t in tools.tools}, {"join_room", "list_agents", "send_message", "read_inbox"})
+                    self.assertEqual({t.name for t in tools.tools}, {"join_room", "list_agents", "send_message", "read_inbox",
+                                                                     "inbox_status", "ack"})
                     outputs.append(tools)
                     joined = await session.call_tool("join_room", {"capabilities": ["code"]})
                     self.assertFalse(joined.isError)

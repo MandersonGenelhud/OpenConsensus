@@ -25,6 +25,87 @@ def text(value):
         raise ValueError("Invalid text")
     return value
 
+# Inbox protocol v2 (M1/M2): a character budget per read, explicit truncation
+# and a continuation ("resume") so no content is ever skipped silently.
+INBOX_DEFAULT_CHARS = 8000
+INBOX_MAX_CHARS = 100000
+INBOX_MIN_CHARS = 100
+
+def inbox_budget(value):
+    if value is None:
+        return INBOX_DEFAULT_CHARS
+    if type(value) is not int or not INBOX_MIN_CHARS <= value <= INBOX_MAX_CHARS:
+        raise ValueError("max_chars out of range")
+    return value
+
+def parse_resume(value):
+    """'SEQ:OFFSET' -> (seq, offset). Both are non-negative integers; seq >= 1."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,15}:[0-9]{1,9}", value):
+        raise ValueError("Invalid resume")
+    seq, offset = value.split(":")
+    return int(seq), int(offset)
+
+def budget_inbox(rows, agent, after, max_chars, resume=None, has_more=False):
+    """Pure M1/M2 selection over rows in seq order (dicts with seq, sender,
+    recipient, body (str, or None when unreadable), created, optional reply_to).
+
+    Whole messages are added while they fit in `max_chars` body characters. A
+    message that does not fit is only cut when it is the first one; then it is
+    returned with truncated/size/offset and the response carries `resume`
+    ("SEQ:OFFSET") and a next_cursor that stays *before* that message, so a
+    cursor never moves past unread content. `resume` applies only to the first
+    row and only if its seq matches (otherwise stale_resume is reported)."""
+    out, used, cursor, token, stale = [], 0, after, None, False
+    more = has_more
+    offset = 0
+    if resume is not None:
+        if rows and rows[0]["seq"] == resume[0]:
+            offset = resume[1]
+        else:
+            stale = True
+    for i, row in enumerate(rows):
+        item = {"seq": row["seq"], "from": row["sender"], "t": int(row["created"])}
+        if row["recipient"] != agent:
+            item["to"] = row["recipient"]
+        if row.get("reply_to"):
+            item["reply_to"] = row["reply_to"]
+        body = row["body"]
+        if body is None:
+            if out and used >= max_chars:
+                more = True
+                break
+            item.update(body=None, unreadable=True)
+            out.append(item)
+            cursor = row["seq"]
+            continue
+        start = offset if i == 0 else 0
+        if start > len(body):
+            raise ValueError("Resume offset beyond message")
+        rest = len(body) - start
+        if used + rest > max_chars:
+            more = True
+            if out:
+                break  # never cut a later message: it comes whole next time
+            end = start + max_chars
+            item.update(body=body[start:end], truncated=True, size=len(body), offset=start)
+            out.append(item)
+            token = "%d:%d" % (row["seq"], end)
+            break
+        item["body"] = body[start:]
+        if start:
+            item.update(offset=start, size=len(body))
+        used += rest
+        out.append(item)
+        cursor = row["seq"]
+    result = {"v": 2, "messages": out, "next_cursor": cursor, "more": more}
+    if token:
+        result["resume"] = token
+    if stale:
+        result["stale_resume"] = True
+    return result
+
 class RoomStore:
     def __init__(self, path):
         self.path = path

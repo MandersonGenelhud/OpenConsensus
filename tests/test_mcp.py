@@ -29,7 +29,7 @@ class MCPTests(unittest.TestCase):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         listed = await session.list_tools()
-                        self.assertEqual({t.name for t in listed.tools}, {"join_room","list_agents","send_message","read_inbox"})
+                        self.assertEqual({t.name for t in listed.tools}, {"join_room","list_agents","send_message","read_inbox","inbox_status","ack"})
                         joined = await session.call_tool("join_room", {"capabilities":["code"]})
                         self.assertFalse(joined.isError)
                         sent = await session.call_tool("send_message", {"recipient":"reviewer","body":"Please review"})

@@ -288,6 +288,9 @@ def verify_database(db,key):
     ok,bad=sb.count_readable(db,key)
     if bad:
         raise SystemExit("FAIL: %d stored message(s) do not authenticate"%bad)
+    _,bad_objects=sb.count_readable_objects(db,key)
+    if bad_objects:
+        raise SystemExit("FAIL: %d stored artifact/board record(s) do not authenticate"%bad_objects)
     return ok
 
 def verify_backup_dir(src,key):
@@ -354,9 +357,11 @@ def rotate_key(base):
         raise SystemExit("integrity_check failed; nothing was changed")
     new=secrets.token_bytes(32)
     try:
+        objects_before=sb.count_readable_objects(work,old)
         done,bad=sb.rekey_database(work,old,new)
         readable,unreadable=sb.count_readable(work,new)
-        if not sb.verify_key(work,new) or readable!=done or unreadable!=bad:
+        if (not sb.verify_key(work,new) or readable!=done or unreadable!=bad
+                or sb.count_readable_objects(work,new)!=objects_before):
             raise SystemExit("Re-encrypted copy failed verification; nothing was changed")
     except BaseException:
         with_suppress_unlink(work)
@@ -375,7 +380,8 @@ def rotate_key(base):
 
 # ------------------------------------------------------------ autostart units
 FORWARDED_ENV=("OC_MAX_CONNECTIONS","OC_REQUEST_DEADLINE","OC_MAX_DB_BYTES","OC_MAX_ROOM_MESSAGES","OC_SEND_RATE",
-               "OC_SEND_WINDOW","OC_RETENTION_DAYS","OC_RETENTION_INTERVAL","OC_AUDIT")
+               "OC_SEND_WINDOW","OC_RETENTION_DAYS","OC_RETENTION_INTERVAL","OC_AUDIT","OC_MAX_WAITERS",
+               "OC_BOARD_WRITERS")
 
 def forwarded_env(environ,socket_mode):
     env=[("OC_SOCKET_MODE",socket_mode)]

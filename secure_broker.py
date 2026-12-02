@@ -1,5 +1,6 @@
 """Private Unix-socket broker with scoped tokens and AES-256-GCM."""
 import hashlib
+import hmac
 import io
 import json
 import math
@@ -18,7 +19,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from openconsensus import RoomStore, ident
+from openconsensus import RoomStore, ident, budget_inbox, inbox_budget, parse_resume
 
 # One size limit, in bytes: the UTF-8 encoded message body.
 MAX_BODY_BYTES = 100_000
@@ -28,6 +29,14 @@ MAX_BODY_BYTES = 100_000
 MAX_REQUEST_BYTES = 6 * MAX_BODY_BYTES + 4096
 # Plaintext and AAD of the key-check verifier stored in security_meta.
 KEY_CHECK = (b"OpenConsensus", b"key-check")
+# Protocol v2 (collaboration engine). Bodies of the room board and artifacts
+# use the same AES-256-GCM key as messages, with their own AAD domains.
+MAX_BOARD_BYTES = 8000            # room state board (M7)
+MAX_ARTIFACT_BYTES = MAX_BODY_BYTES  # content-addressed artifacts (M6); keeps MAX_REQUEST_BYTES valid
+MAX_WAIT_SECONDS = 25             # long-poll (M4), further bounded by the request deadline
+WAIT_MARGIN = 1.0                 # a wait ends this long before the request deadline
+DEDUPE_WINDOW = 86400             # client_id idempotency window, seconds (M5)
+SHA256_HEX = frozenset("0123456789abcdef")
 
 DEFAULTS = {
     "max_connections": 8,          # concurrent connections, authenticated or not
@@ -38,6 +47,8 @@ DEFAULTS = {
     "send_window": 60,             # ... per this many seconds
     "retention_days": 0,           # delete messages older than this; 0 = keep forever
     "retention_interval": 3600,    # seconds between retention passes
+    "max_waiters": 4,              # concurrent long-poll waits (all identities); 1 per identity
+    "max_room_artifacts": 1000,    # stored artifacts per room
 }
 
 class Denied(Exception):
@@ -67,11 +78,15 @@ def body_text(value):
     return raw
 
 class EncryptedStore(RoomStore):
-    def __init__(self,path,key,max_db_bytes=DEFAULTS["max_db_bytes"],max_room_messages=DEFAULTS["max_room_messages"]):
+    def __init__(self,path,key,max_db_bytes=DEFAULTS["max_db_bytes"],max_room_messages=DEFAULTS["max_room_messages"],
+                 max_room_artifacts=DEFAULTS["max_room_artifacts"]):
         if len(key)!=32:
             raise ValueError("Expected 256-bit key")
         self.cipher=AESGCM(key)
-        self.max_db_bytes,self.max_room_messages=max_db_bytes,max_room_messages
+        # Keyed digest for client_id idempotency checks: equal retries are
+        # recognised without storing a plaintext hash of the body.
+        self._mac_key=hmac.new(key,b"oc-dedupe-v1",hashlib.sha256).digest()
+        self.max_db_bytes,self.max_room_messages,self.max_room_artifacts=max_db_bytes,max_room_messages,max_room_artifacts
         super().__init__(path)
         with closing(self.db()) as c,c:
             c.execute("CREATE TABLE IF NOT EXISTS security_meta (id INTEGER PRIMARY KEY, verifier BLOB)")
@@ -88,6 +103,22 @@ class EncryptedStore(RoomStore):
                       "visible_from INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room,agent))")
             # Agents registered before this table existed keep their full history.
             c.execute("INSERT OR IGNORE INTO agent_state(room,agent,visible_from,epoch) SELECT room,id,0,0 FROM agents")
+            self._migrate_v2(c)
+    @staticmethod
+    def _migrate_v2(c):
+        """Protocol v2 schema (idempotent, additive; older brokers ignore it)."""
+        if "reply_to" not in {r[1] for r in c.execute("PRAGMA table_info(messages)")}:
+            c.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER")
+        if "acked" not in {r[1] for r in c.execute("PRAGMA table_info(agent_state)")}:
+            c.execute("ALTER TABLE agent_state ADD COLUMN acked INTEGER NOT NULL DEFAULT 0")
+        c.execute("CREATE INDEX IF NOT EXISTS messages_room_seq ON messages(room,seq)")
+        c.execute("CREATE TABLE IF NOT EXISTS send_keys (room TEXT NOT NULL, sender TEXT NOT NULL, client_id TEXT NOT NULL, "
+                  "seq INTEGER NOT NULL, digest BLOB NOT NULL, created REAL NOT NULL, PRIMARY KEY(room,sender,client_id))")
+        c.execute("CREATE INDEX IF NOT EXISTS send_keys_created ON send_keys(created)")
+        c.execute("CREATE TABLE IF NOT EXISTS artifacts (room TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, "
+                  "owner TEXT NOT NULL, body BLOB NOT NULL, created REAL NOT NULL, PRIMARY KEY(room,sha256))")
+        c.execute("CREATE TABLE IF NOT EXISTS boards (room TEXT PRIMARY KEY, version INTEGER NOT NULL, "
+                  "updated_by TEXT NOT NULL, body BLOB NOT NULL, updated REAL NOT NULL)")
     def db(self):
         """Every connection carries a hard SQLite page ceiling (max_page_count):
         the file can never grow beyond OC_MAX_DB_BYTES, whatever the statement.
@@ -114,23 +145,62 @@ class EncryptedStore(RoomStore):
     @staticmethod
     def aad(room,sender,recipient,seq):
         return json.dumps(["oc-v1",room,sender,recipient,seq],separators=(",",":")).encode()
-    def send(self,room,sender,recipient,body):
+    @staticmethod
+    def artifact_aad(room,sha256):
+        return json.dumps(["oc-artifact-v1",room,sha256],separators=(",",":")).encode()
+    @staticmethod
+    def board_aad(room,version):
+        return json.dumps(["oc-board-v1",room,version],separators=(",",":")).encode()
+    def _check_space(self,c,extra):
+        # Pages on the freelist (after retention deletes) are reusable: not counted.
+        used=c.execute("PRAGMA page_count").fetchone()[0]-c.execute("PRAGMA freelist_count").fetchone()[0]
+        size=used*c.execute("PRAGMA page_size").fetchone()[0]
+        if size+extra+1024>self.max_db_bytes:  # ciphertext adds 28 bytes; row/page overhead
+            raise QuotaExceeded()
+    @staticmethod
+    def _floor(c,room,agent):
+        row=c.execute("SELECT visible_from FROM agent_state WHERE room=? AND agent=?",(room,agent)).fetchone()
+        return row[0] if row else 0
+    def send(self,room,sender,recipient,body,reply_to=None,client_id=None):
+        """reply_to (M5): seq of a message in this room that the sender can see.
+        client_id (M5): idempotency key per sender; a retry with the same key and
+        the same recipient/reply_to/body within DEDUPE_WINDOW returns the original
+        seq with duplicate=true instead of storing a second copy; the same key
+        with different content is rejected (400) rather than silently dropped."""
         ident(room); ident(sender); ident(recipient); raw=body_text(body)
+        if reply_to is not None and (type(reply_to) is not int or reply_to<1):
+            raise ValueError("Invalid reply_to")
+        if client_id is not None:
+            ident(client_id)
+        digest=hmac.new(self._mac_key,json.dumps([recipient,reply_to]).encode()+b"\0"+raw,hashlib.sha256).digest()
+        now=time.time()
         with closing(self.db()) as c,c:
             c.execute("BEGIN IMMEDIATE")  # serialize quota check and insert across threads
             ids={r[0] for r in c.execute("SELECT id FROM agents WHERE room=?",(room,))}
             if sender not in ids or (recipient!="all" and recipient not in ids):
                 raise ValueError("Register participants first")
+            if client_id is not None:
+                c.execute("DELETE FROM send_keys WHERE created<?",(now-DEDUPE_WINDOW,))
+                row=c.execute("SELECT seq,digest FROM send_keys WHERE room=? AND sender=? AND client_id=?",
+                              (room,sender,client_id)).fetchone()
+                if row is not None:
+                    if hmac.compare_digest(row[1],digest):
+                        return {"seq":row[0],"duplicate":True}
+                    raise ValueError("client_id already used for different content")
+            if reply_to is not None:
+                row=c.execute("SELECT sender,recipient FROM messages WHERE seq=? AND room=?",(reply_to,room)).fetchone()
+                if (row is None or reply_to<=self._floor(c,room,sender)
+                        or not (row[0]==sender or row[1] in (sender,"all"))):
+                    raise ValueError("Invalid reply_to")
             if c.execute("SELECT COUNT(*) FROM messages WHERE room=?",(room,)).fetchone()[0]>=self.max_room_messages:
                 raise QuotaExceeded()
-            # Pages on the freelist (after retention deletes) are reusable: not counted.
-            used=c.execute("PRAGMA page_count").fetchone()[0]-c.execute("PRAGMA freelist_count").fetchone()[0]
-            size=used*c.execute("PRAGMA page_size").fetchone()[0]
-            if size+len(raw)+1024>self.max_db_bytes:  # ciphertext adds 28 bytes; row/page overhead
-                raise QuotaExceeded()
-            seq=c.execute("INSERT INTO messages(room,sender,recipient,body,created) VALUES(?,?,?,?,?)",(room,sender,recipient,b"",time.time())).lastrowid
+            self._check_space(c,len(raw))
+            seq=c.execute("INSERT INTO messages(room,sender,recipient,body,created,reply_to) VALUES(?,?,?,?,?,?)",
+                          (room,sender,recipient,b"",now,reply_to)).lastrowid
             cipher=self.seal(raw,self.aad(room,sender,recipient,seq))
             c.execute("UPDATE messages SET body=? WHERE seq=?",(cipher,seq))
+            if client_id is not None:
+                c.execute("INSERT INTO send_keys VALUES(?,?,?,?,?,?)",(room,sender,client_id,seq,digest,now))
         return {"seq":seq}
     @staticmethod
     def _room_max_seq_sql():
@@ -165,7 +235,10 @@ class EncryptedStore(RoomStore):
         # Raw connection: deleting never grows the file, and retention must still
         # work when the file is above a lowered cap (where self.db() refuses).
         with closing(RoomStore.db(self)) as c,c:
-            return c.execute(sql,args).rowcount
+            count=c.execute(sql,args).rowcount
+            c.execute(sql.replace("messages","artifacts"),args)
+            c.execute("DELETE FROM send_keys WHERE created<?",(time.time()-DEDUPE_WINDOW,))
+            return count
     def inbox(self,room,agent,after=0,limit=10):
         if type(limit) is not int or not 1<=limit<=10:
             raise ValueError("Limit 1–10")
@@ -180,6 +253,135 @@ class EncryptedStore(RoomStore):
                 row["body"]=None
                 row["unreadable"]=True
         return rows
+    # ------------------------------------------------------------ protocol v2
+    def _visible_sql(self):
+        return "FROM messages WHERE room=? AND seq>? AND (recipient=? OR recipient='all') AND sender<>?"
+    def _require_member(self,c,room,agent):
+        if c.execute("SELECT 1 FROM agents WHERE room=? AND id=?",(room,agent)).fetchone() is None:
+            raise ValueError("Register first")
+    def inbox_v2(self,room,agent,after=0,limit=10,max_chars=None,resume=None):
+        """M1/M2: compact rows, a character budget and explicit continuation."""
+        ident(room); ident(agent)
+        if type(limit) is not int or not 1<=limit<=10 or type(after) is not int or after<0:
+            raise ValueError("Invalid cursor or limit")
+        max_chars=inbox_budget(max_chars)
+        resume=parse_resume(resume)
+        with closing(self.db()) as c:
+            self._require_member(c,room,agent)
+            after=max(after,self._floor(c,room,agent))
+            rows=c.execute("SELECT seq,sender,recipient,body,created,reply_to "+self._visible_sql()+" ORDER BY seq LIMIT ?",
+                           (room,after,agent,agent,limit+1)).fetchall()
+        has_more=len(rows)>limit
+        decoded=[]
+        for seq,sender,recipient,body,created,reply_to in rows[:limit]:
+            try:
+                text=self.unseal(body,self.aad(room,sender,recipient,seq)).decode()
+            except (InvalidTag,ValueError):
+                text=None  # tampered or corrupt: flagged unreadable, the cursor can move past it
+            decoded.append({"seq":seq,"sender":sender,"recipient":recipient,"body":text,"created":created,"reply_to":reply_to})
+        return budget_inbox(decoded,agent,after,max_chars,resume,has_more)
+    def status(self,room,agent,after=None):
+        """M3: cheap pending/last-seq/ack summary for one agent (no bodies)."""
+        ident(room); ident(agent)
+        if after is not None and (type(after) is not int or after<0):
+            raise ValueError("Invalid cursor")
+        with closing(self.db()) as c:
+            self._require_member(c,room,agent)
+            floor,acked=c.execute("SELECT visible_from,acked FROM agent_state WHERE room=? AND agent=?",(room,agent)).fetchone()
+            base=max(acked if after is None else after,floor)
+            pending=c.execute("SELECT COUNT(*) "+self._visible_sql(),(room,base,agent,agent)).fetchone()[0]
+            unacked=c.execute("SELECT COUNT(*) "+self._visible_sql(),(room,max(acked,floor),agent,agent)).fetchone()[0]
+            last=c.execute("SELECT MAX(seq) "+self._visible_sql(),(room,floor,agent,agent)).fetchone()[0]
+        return {"v":2,"pending":pending,"last_seq":last or floor,"acked":acked,"unacked":unacked}
+    def ack(self,room,agent,seq):
+        """Record that `agent` has processed everything up to `seq` (monotonic)."""
+        ident(room); ident(agent)
+        if type(seq) is not int or seq<0:
+            raise ValueError("Invalid seq")
+        with closing(self.db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            self._require_member(c,room,agent)
+            if seq>c.execute("SELECT "+self._room_max_seq_sql(),(room,)).fetchone()[0]:
+                raise ValueError("Cannot acknowledge a future seq")
+            c.execute("UPDATE agent_state SET acked=MAX(acked,?) WHERE room=? AND agent=?",(seq,room,agent))
+            acked=c.execute("SELECT acked FROM agent_state WHERE room=? AND agent=?",(room,agent)).fetchone()[0]
+        return {"acked":acked}
+    def board_get(self,room,agent):
+        """M7: the room's state board (decisions, open items, artifact refs)."""
+        ident(room); ident(agent)
+        with closing(self.db()) as c:
+            self._require_member(c,room,agent)
+            row=c.execute("SELECT version,updated_by,body,updated FROM boards WHERE room=?",(room,)).fetchone()
+        if row is None:
+            return {"v":2,"version":0,"body":""}
+        version,by,body,updated=row
+        try:
+            text=self.unseal(body,self.board_aad(room,version)).decode()
+        except (InvalidTag,ValueError):
+            return {"v":2,"version":version,"updated_by":by,"t":int(updated),"body":None,"unreadable":True}
+        return {"v":2,"version":version,"updated_by":by,"t":int(updated),"body":text}
+    def board_put(self,room,agent,body,version):
+        """Compare-and-set: `version` must be the current version (0 = none yet)."""
+        ident(room); ident(agent)
+        raw=body.encode("utf-8") if isinstance(body,str) else None
+        if raw is None or len(raw)>MAX_BOARD_BYTES:
+            raise TooLarge("Board too large") if raw is not None else ValueError("Invalid board")
+        if type(version) is not int or version<0:
+            raise ValueError("Invalid version")
+        with closing(self.db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            self._require_member(c,room,agent)
+            row=c.execute("SELECT version FROM boards WHERE room=?",(room,)).fetchone()
+            if (row[0] if row else 0)!=version:
+                raise ValueError("Board version conflict")
+            self._check_space(c,len(raw))
+            new=version+1
+            c.execute("INSERT INTO boards VALUES(?,?,?,?,?) ON CONFLICT(room) DO UPDATE SET version=excluded.version, "
+                      "updated_by=excluded.updated_by, body=excluded.body, updated=excluded.updated",
+                      (room,new,agent,self.seal(raw,self.board_aad(room,new)),time.time()))
+        return {"version":new}
+    def artifact_put(self,room,agent,content):
+        """M6: content-addressed, room-scoped, encrypted. Same content -> same ref."""
+        ident(room); ident(agent); raw=body_text(content)
+        digest=hashlib.sha256(raw).hexdigest()
+        with closing(self.db()) as c,c:
+            c.execute("BEGIN IMMEDIATE")
+            self._require_member(c,room,agent)
+            ref={"ref":"artifact:sha256:"+digest,"sha256":digest,"bytes":len(raw),"chars":len(content)}
+            if c.execute("SELECT 1 FROM artifacts WHERE room=? AND sha256=?",(room,digest)).fetchone():
+                return {**ref,"existing":True}
+            if c.execute("SELECT COUNT(*) FROM artifacts WHERE room=?",(room,)).fetchone()[0]>=self.max_room_artifacts:
+                raise QuotaExceeded()
+            self._check_space(c,len(raw))
+            c.execute("INSERT INTO artifacts VALUES(?,?,?,?,?,?)",
+                      (room,digest,len(raw),agent,self.seal(raw,self.artifact_aad(room,digest)),time.time()))
+        return ref
+    def artifact_get(self,room,agent,sha256,offset=0,max_chars=None):
+        ident(room); ident(agent)
+        if not isinstance(sha256,str) or len(sha256)!=64 or not set(sha256)<=SHA256_HEX:
+            raise ValueError("Invalid sha256")
+        if type(offset) is not int or offset<0:
+            raise ValueError("Invalid offset")
+        max_chars=inbox_budget(max_chars)
+        with closing(self.db()) as c:
+            self._require_member(c,room,agent)
+            row=c.execute("SELECT body FROM artifacts WHERE room=? AND sha256=?",(room,sha256)).fetchone()
+        if row is None:
+            raise ValueError("Unknown artifact")
+        try:
+            raw=self.unseal(row[0],self.artifact_aad(room,sha256))
+        except InvalidTag:
+            raise ValueError("Artifact unreadable") from None
+        if hashlib.sha256(raw).hexdigest()!=sha256:
+            raise ValueError("Artifact unreadable")
+        text=raw.decode()
+        if offset>len(text):
+            raise ValueError("Offset beyond artifact")
+        part=text[offset:offset+max_chars]
+        result={"v":2,"sha256":sha256,"size":len(text),"offset":offset,"body":part}
+        if offset+len(part)<len(text):
+            result.update(truncated=True,next_offset=offset+len(part))
+        return result
 
 def ro_uri(path):
     """Read-only SQLite URI (percent-encoded; file:///C:/... on Windows)."""
@@ -231,8 +433,56 @@ def rekey_database(path,old_key,new_key):
                 continue
             c.execute("UPDATE messages SET body=? WHERE seq=?",(seal(plain,aad),seq))
             done+=1
+        # Protocol v2 objects (absent in older databases): artifacts and boards are
+        # re-encrypted the same way; dedupe digests are keyed by the old key, so
+        # they are dropped (a retry after rotation is stored again: at-least-once).
+        for table,select,aad_of,update in _V2_OBJECTS:
+            if not _has_table(c,table):
+                continue
+            for row in c.execute(select).fetchall():
+                aad=aad_of(row)
+                try:
+                    body=row[-1]
+                    if not isinstance(body,bytes) or len(body)<28:
+                        raise InvalidTag()
+                    plain=old.decrypt(body[:12],body[12:],aad)
+                except InvalidTag:
+                    continue  # stays unreadable, like messages
+                c.execute(update,(seal(plain,aad),)+tuple(row[:-1]))
+        if _has_table(c,"send_keys"):
+            c.execute("DELETE FROM send_keys")
         c.execute("UPDATE security_meta SET verifier=? WHERE id=1",(seal(*KEY_CHECK),))
     return done,bad
+
+def _has_table(c,name):
+    return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(name,)).fetchone() is not None
+
+# (table, SELECT key columns..., body; AAD from the row; UPDATE body by key)
+_V2_OBJECTS=(
+    ("artifacts","SELECT room,sha256,body FROM artifacts",lambda r:EncryptedStore.artifact_aad(r[0],r[1]),
+     "UPDATE artifacts SET body=? WHERE room=? AND sha256=?"),
+    ("boards","SELECT room,version,body FROM boards",lambda r:EncryptedStore.board_aad(r[0],r[1]),
+     "UPDATE boards SET body=? WHERE room=? AND version=?"),
+)
+
+def count_readable_objects(path,key):
+    """(readable, unreadable) protocol-v2 artifacts and boards under `key`. Read-only."""
+    cipher=AESGCM(key)
+    ok=bad=0
+    with closing(_ro(path)) as c:
+        for table,select,aad_of,_ in _V2_OBJECTS:
+            if not _has_table(c,table):
+                continue
+            for row in c.execute(select):
+                body=row[-1]
+                try:
+                    if not isinstance(body,bytes) or len(body)<28:
+                        raise InvalidTag()
+                    cipher.decrypt(body[:12],body[12:],aad_of(row))
+                    ok+=1
+                except InvalidTag:
+                    bad+=1
+    return ok,bad
 
 def count_readable(path,key):
     """(readable, unreadable) message bodies under `key`. Read-only."""
@@ -278,11 +528,99 @@ def parse_registry(data):
         raise ValueError("Invalid registry")
     return tokens,frozenset((ident(r["room"]),ident(r["agent"])) for r in revoked.values())
 
+class Waiters:
+    """M4 long-poll: in-process wake-ups on send. A wait holds one of the bounded
+    connection slots, so at most `per_identity` waits per token and `total`
+    overall; beyond that the request answers at once with busy=true."""
+    def __init__(self,total=DEFAULTS["max_waiters"],per_identity=1):
+        self.total,self.per_identity=total,per_identity
+        self.cond=threading.Condition()
+        self.versions={}   # room -> counter, bounded by the rooms in the registry
+        self.active={}     # identity -> active waits
+        self.count=0
+        self.closed=False
+    def bump(self,room):
+        with self.cond:
+            self.versions[room]=self.versions.get(room,0)+1
+            self.cond.notify_all()
+    def close(self):
+        with self.cond:
+            self.closed=True
+            self.cond.notify_all()
+    def wait(self,key,room,check,ready,until,clock=time.monotonic):
+        """Run check() until ready(result) or `until` (monotonic). Returns
+        (result, busy). check() runs outside the lock; a send between the
+        version snapshot and the wait is never missed."""
+        with self.cond:
+            version=self.versions.get(room,0)
+        result=check()
+        if ready(result) or until<=clock():
+            return result,False
+        with self.cond:
+            if self.closed or self.active.get(key,0)>=self.per_identity or self.count>=self.total:
+                return result,True
+            self.active[key]=self.active.get(key,0)+1
+            self.count+=1
+        try:
+            while True:
+                with self.cond:
+                    while self.versions.get(room,0)==version and not self.closed:
+                        remaining=until-clock()
+                        if remaining<=0:
+                            break
+                        self.cond.wait(remaining)
+                    version=self.versions.get(room,0)
+                    stop=self.closed or until<=clock()
+                result=check()
+                if ready(result) or stop:
+                    return result,False
+        finally:
+            with self.cond:
+                self.count-=1
+                self.active[key]-=1
+                if not self.active[key]:
+                    del self.active[key]
+
+def parse_board_writers(value):
+    """OC_BOARD_WRITERS: 'room:agent' entries separated by '.', e.g.
+    'demo:coordinator.ops:lead' (characters valid in unit files)."""
+    writers=set()
+    for item in filter(None,(value or "").split(".")):
+        room,sep,agent=item.partition(":")
+        if not sep:
+            raise ValueError("Invalid board writer")
+        writers.add((ident(room),ident(agent)))
+    return frozenset(writers)
+
+def _wait_seconds(value):
+    if value is None:
+        return 0
+    if type(value) is not int or not 0<=value<=MAX_WAIT_SECONDS:
+        raise ValueError("wait_seconds out of range")
+    return value
+
 class ScopedAPI:
-    def __init__(self,store,registry,send_rate=DEFAULTS["send_rate"],send_window=DEFAULTS["send_window"]):
+    # route: (identity field that must equal the token's agent, allowed fields)
+    ROUTE_FIELDS={"/register":("agent",{"room","agent","capabilities"}),
+                  "/agents":(None,{"room"}),
+                  "/send":("sender",{"room","sender","recipient","body","reply_to","client_id"}),
+                  "/inbox":("agent",{"room","agent","after","limit","v","max_chars","wait_seconds","resume"}),
+                  "/status":("agent",{"room","agent","after","wait_seconds"}),
+                  "/ack":("agent",{"room","agent","seq"}),
+                  "/board":("agent",{"room","agent"}),
+                  "/board/put":("agent",{"room","agent","body","version"}),
+                  "/artifact/put":("agent",{"room","agent","content"}),
+                  "/artifact/get":("agent",{"room","agent","sha256","offset","max_chars"})}
+    V2_INBOX_FIELDS=frozenset({"max_chars","wait_seconds","resume"})
+    def __init__(self,store,registry,send_rate=DEFAULTS["send_rate"],send_window=DEFAULTS["send_window"],
+                 max_waiters=DEFAULTS["max_waiters"],board_writers=frozenset()):
         self.store,self.registry=store,Path(registry)
-        self.limiter=RateLimiter(send_rate,send_window)
+        self.limiter=RateLimiter(send_rate,send_window)  # /send and /artifact/put
         self.register_limiter=RateLimiter(10,60)  # /register writes too: throttle it per identity
+        self.ack_limiter=RateLimiter(120,60)      # /ack writes: generous, still bounded
+        self.board_limiter=RateLimiter(30,60)     # /board/put
+        self.waiters=Waiters(max_waiters)
+        self.board_writers=frozenset(board_writers)
     def authenticate(self,auth):
         if not isinstance(auth,str) or not auth.startswith("Bearer "):
             raise Denied()
@@ -301,37 +639,78 @@ class ScopedAPI:
         raise Denied()
     def identity(self,auth):
         return tuple(self.authenticate(auth)[:2])
-    def call(self,route,auth,data,who=None):
+    def call(self,route,auth,data,who=None,deadline=None):
+        """deadline: absolute time.monotonic() by which the request must be
+        answered (the handler's request deadline); long-poll waits end
+        WAIT_MARGIN seconds before it."""
         who=who or self.authenticate(auth)
         room,agent=who.room,who.agent
         if not isinstance(data,dict) or data.get("room")!=room:
             raise Denied()
-        routes={"/register":("agent",{"room","agent","capabilities"},self.store.register),
-                "/agents":(None,{"room"},self.store.agents),
-                "/send":("sender",{"room","sender","recipient","body"},self.store.send),
-                "/inbox":("agent",{"room","agent","after","limit"},self.store.inbox)}
-        if route not in routes:
+        if route not in self.ROUTE_FIELDS:
             raise Denied()
-        field,allowed,method=routes[route]
+        field,allowed=self.ROUTE_FIELDS[route]
         if set(data)-allowed or (field and data.get(field)!=agent):
             raise Denied()
         if route=="/send":
             if (room,data.get("recipient")) in who.revoked:
                 raise ValueError("Recipient revoked")
             self.limiter.check((room,agent))
+        elif route=="/artifact/put":
+            self.limiter.check((room,agent))
         elif route=="/register":
             self.register_limiter.check((room,agent))
+        elif route=="/ack":
+            self.ack_limiter.check((room,agent))
+        elif route=="/board/put":
+            if (room,agent) not in self.board_writers:
+                raise Denied()
+            self.board_limiter.check((room,agent))
         try:
             if route=="/register":
-                return method(**data,epoch=who.epoch)
+                return self.store.register(**data,epoch=who.epoch)
             self.store.apply_epoch(room,agent,who.epoch)
-            result=method(**data)
+            result=self._dispatch(route,dict(data),(room,agent),deadline)
         except sqlite3.OperationalError as exc:
             if getattr(exc,"sqlite_errorcode",None)==getattr(sqlite3,"SQLITE_FULL",13) or "full" in str(exc).lower():
                 raise QuotaExceeded() from None
             raise
         if route=="/agents":
             result=[a for a in result if (room,a["id"]) not in who.revoked]
+        return result
+    def _dispatch(self,route,data,key,deadline):
+        store=self.store
+        if route=="/agents":
+            return store.agents(**data)
+        if route=="/send":
+            result=store.send(**data)
+            if not result.get("duplicate"):
+                self.waiters.bump(key[0])
+            return result
+        if route=="/inbox":
+            if data.get("v") is None:
+                if set(data)&self.V2_INBOX_FIELDS:
+                    raise ValueError("Protocol v2 fields require v=2")
+                return store.inbox(**data)  # legacy shape, unchanged
+            if data.pop("v")!=2:
+                raise ValueError("Unsupported protocol version")
+            wait=_wait_seconds(data.pop("wait_seconds",None))
+            return self._wait(key,wait,deadline,lambda:store.inbox_v2(**data),
+                              lambda r:bool(r["messages"]) or r.get("stale_resume",False))
+        if route=="/status":
+            wait=_wait_seconds(data.pop("wait_seconds",None))
+            return self._wait(key,wait,deadline,lambda:store.status(**data),lambda r:r["pending"]>0)
+        method={"/ack":store.ack,"/board":store.board_get,"/board/put":store.board_put,
+                "/artifact/put":store.artifact_put,"/artifact/get":store.artifact_get}[route]
+        return method(**data)
+    def _wait(self,key,wait,deadline,check,ready):
+        now=time.monotonic()
+        until=now+wait
+        if deadline is not None:
+            until=min(until,deadline-WAIT_MARGIN)
+        result,busy=self.waiters.wait(key,key[0],check,ready,until)
+        if busy:
+            result=dict(result,busy=True)
         return result
 
 class Retention(threading.Thread):
@@ -369,7 +748,7 @@ class _DeadlineReader(io.RawIOBase):
         self.sock.settimeout(remaining)
         return self.sock.recv_into(buffer)
 
-ROUTES=("/register","/agents","/send","/inbox")
+ROUTES=tuple(ScopedAPI.ROUTE_FIELDS)
 
 class AuditLog:
     """JSON-lines audit trail. Fields are identifiers, numbers and exception class
@@ -417,7 +796,8 @@ def handler(api,deadline=DEFAULTS["request_deadline"],audit=NO_AUDIT):
         def setup(self):
             super().setup()
             self.rfile.close()  # replace the plain makefile() reader
-            self.rfile=io.BufferedReader(_DeadlineReader(self.connection,time.monotonic()+deadline))
+            self.deadline_at=time.monotonic()+deadline
+            self.rfile=io.BufferedReader(_DeadlineReader(self.connection,self.deadline_at))
             self.status=None
             self.body_pending=True
         def log_message(self,*args):
@@ -438,11 +818,13 @@ def handler(api,deadline=DEFAULTS["request_deadline"],audit=NO_AUDIT):
                 raw_body=self.rfile.read(size)
                 self.body_pending=False
                 data=json.loads(raw_body)
-                result=api.call(self.path,auth,data,who)
+                result=api.call(self.path,auth,data,who,deadline=self.deadline_at)
                 if isinstance(result,dict) and type(result.get("seq")) is int:
                     rec["seq"]=result["seq"]
                 elif isinstance(result,list):
                     rec["count"]=len(result)
+                elif isinstance(result,dict) and isinstance(result.get("messages"),list):
+                    rec["count"]=len(result["messages"])
                 self.out(200,result)
             except TimeoutError as e:
                 rec["error"]=type(e).__name__
@@ -497,7 +879,7 @@ def handler(api,deadline=DEFAULTS["request_deadline"],audit=NO_AUDIT):
             self.drain()
             self.status=status
             self.connection.settimeout(5)
-            raw=json.dumps(obj,ensure_ascii=False).encode()
+            raw=json.dumps(obj,ensure_ascii=False,separators=(",",":")).encode()  # M2: compact
             self.send_response(status)
             self.send_header("Content-Type","application/json")
             self.send_header("Content-Length",str(len(raw)))
@@ -575,7 +957,17 @@ def settings_from_env(environ):
     mode=environ.get("OC_SOCKET_MODE","0600").strip()
     if mode not in ("0600","0660"):
         raise SystemExit("OC_SOCKET_MODE must be 0600 or 0660")
-    return {"max_connections":number("OC_MAX_CONNECTIONS",DEFAULTS["max_connections"]),
+    max_connections=number("OC_MAX_CONNECTIONS",DEFAULTS["max_connections"])
+    max_waiters=number("OC_MAX_WAITERS",max(1,max_connections//2))
+    if max_waiters>=max_connections and max_connections>1:
+        raise SystemExit("OC_MAX_WAITERS must be smaller than OC_MAX_CONNECTIONS")
+    try:
+        board_writers=parse_board_writers(environ.get("OC_BOARD_WRITERS","").strip())
+    except ValueError:
+        raise SystemExit("OC_BOARD_WRITERS must be room:agent entries separated by '.'") from None
+    return {"max_connections":max_connections,
+            "max_waiters":max_waiters,
+            "board_writers":board_writers,
             "request_deadline":number("OC_REQUEST_DEADLINE",DEFAULTS["request_deadline"]),
             "max_db_bytes":number("OC_MAX_DB_BYTES",DEFAULTS["max_db_bytes"]),
             "max_room_messages":number("OC_MAX_ROOM_MESSAGES",DEFAULTS["max_room_messages"]),
@@ -614,7 +1006,8 @@ def serve(socket_path,db_path,key_path,registry_path,cfg,audit_path=None):
         audit=NO_AUDIT
     prepare_socket(socket_path)
     store=EncryptedStore(db_path,Path(key_path).read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
-    api=ScopedAPI(store,registry_path,cfg["send_rate"],cfg["send_window"])
+    api=ScopedAPI(store,registry_path,cfg["send_rate"],cfg["send_window"],
+                  cfg.get("max_waiters",DEFAULTS["max_waiters"]),cfg.get("board_writers",frozenset()))
     retention=None
     if cfg["retention_days"]:
         retention=Retention(store,cfg["retention_days"],cfg["retention_interval"],
@@ -635,6 +1028,7 @@ def serve(socket_path,db_path,key_path,registry_path,cfg,audit_path=None):
         server.serve_forever()
     finally:
         server.server_close()  # no new connections from here on
+        api.waiters.close()    # end long-poll waits now instead of at their deadline
         socket_path.unlink(missing_ok=True)
         if retention:
             retention.stop()
