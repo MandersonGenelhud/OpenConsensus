@@ -1,0 +1,2 @@
+# Input for tools/requirements-audit.lock (CI audit job).
+pip-audit==2.10.1

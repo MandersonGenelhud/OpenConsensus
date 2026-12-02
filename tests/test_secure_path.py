@@ -268,6 +268,75 @@ class SecureHTTPTests(BrokerFixture):
         with self.assertRaises(ValueError):
             self.make_server(str(self.tmp/"bad.sock"), self.api, socket_mode=0o666)
 
+class AuditLogTests(BrokerFixture):
+    """A7: JSON-lines audit records without secrets."""
+    def start(self):
+        from secure_broker import AuditLog
+        if not hasattr(self, "audit_path"):
+            self.audit_path = self.tmp/"audit.log"
+            self.audit = AuditLog.to_file(self.audit_path, max_bytes=4096, backups=2)
+            self.addCleanup(self.audit.close)
+        self.server_options = {"audit": self.audit}
+        super().start()
+
+    def audit_records(self):
+        lines = []
+        for path in sorted(self.tmp.glob("audit.log*"), reverse=True):
+            lines += path.read_text().splitlines()
+        return [json.loads(l) for l in lines]
+
+    def test_records_fields_and_never_secrets(self):
+        canary = "CANARY-body-%s" % secrets.token_hex(8)
+        seq = self.send("alice", "bob", canary)[1]["seq"]
+        self.post("/inbox", "bob", {"room": "one", "agent": "bob"})
+        bogus = secrets.token_hex(32)
+        self.post("/agents", "Bearer " + bogus, {"room": "one"})
+        self.post("/agents", "alice", {"room": "two"})
+        self.post("/../etc/" + canary, "alice", {"room": "one"})
+        self.post("/send", "alice", {"room": "one", "sender": "alice", "recipient": "zed", "body": canary})
+        self.server.shutdown()  # ensure every handler has finished writing
+        self.thread.join(3)
+        text = "".join(p.read_text() for p in self.tmp.glob("audit.log*"))
+        secrets_seen = [canary, bogus] + list(self.tokens.values())
+        secrets_seen += [hashlib.sha256(t.encode()).hexdigest() for t in [bogus] + list(self.tokens.values())]
+        for secret in secrets_seen:
+            self.assertNotIn(secret, text)
+        self.assertNotIn("capabilities", text)
+        recs = [r for r in self.audit_records() if r["event"] == "request"]
+        send = [r for r in recs if r["route"] == "/send" and r["status"] == 200][0]
+        self.assertEqual((send["room"], send["agent"], send["seq"]), ("one", "alice", seq))
+        self.assertGreater(send["bytes"], len(canary))
+        self.assertIsInstance(send["ms"], float)
+        inbox = [r for r in recs if r["route"] == "/inbox"][0]
+        self.assertEqual((inbox["agent"], inbox["count"]), ("bob", 1))
+        denied = [r for r in recs if r.get("error") == "Denied" and "agent" not in r]
+        self.assertEqual(denied[0]["status"], 403, "failed auth is recorded without identity")
+        cross = [r for r in recs if r["route"] == "/agents" and r.get("agent") == "alice" and r["status"] == 403]
+        self.assertEqual(cross[0]["room"], "one", "room comes from the token, not from request data")
+        self.assertTrue(any(r["route"] == "other" for r in recs))
+        self.assertTrue(any(r["route"] == "/send" and r["status"] == 400 and r["error"] == "ValueError" for r in recs))
+        for r in recs:
+            self.assertLessEqual(set(r), {"ts", "event", "route", "room", "agent", "status", "seq", "count",
+                                          "bytes", "ms", "error"})
+
+    def test_rotation_bounds_size(self):
+        for i in range(60):
+            self.post("/agents", "alice", {"room": "one"})
+        self.server.shutdown()
+        self.thread.join(3)
+        files = sorted(p.name for p in self.tmp.glob("audit.log*"))
+        self.assertEqual(files, ["audit.log", "audit.log.1", "audit.log.2"])
+        self.assertTrue(all((self.tmp/f).stat().st_size <= 4096 for f in files))
+        self.assertEqual(stat.S_IMODE((self.tmp/"audit.log").stat().st_mode) & 0o077, 0)
+
+    def test_disk_full_maps_to_507(self):
+        import sqlite3
+        with unittest.mock.patch.object(self.store, "send", side_effect=sqlite3.OperationalError("database or disk is full")):
+            status, payload, _ = self.send("alice", "bob", "x")
+        self.assertEqual((status, payload), (507, {"error": "Storage quota exceeded"}))
+        status, _, _ = self.post("/agents", "alice", raw=b"[" * 100000 + b"]" * 100000, data=None)
+        self.assertEqual(status, 400, "deep JSON nesting is a client error, not a 500")
+
 class TunnelFixture(BrokerFixture):
     """The unchanged legacy BrokerClient (mcp_bridge.py) through a TCP->Unix tunnel."""
     def setUp(self):
@@ -417,6 +486,14 @@ class RateLimitTests(BrokerFixture):
         self.assertEqual(self.send("bob", "alice", "unaffected")[0], 200)
         self.assertEqual(self.post("/inbox", "bob", {"room": "one", "agent": "bob"})[0], 200)
 
+class RegisterThrottleTests(BrokerFixture):
+    def test_register_is_throttled_per_identity(self):
+        statuses = [self.post("/register", "alice", {"room": "one", "agent": "alice", "capabilities": []})[0]
+                    for _ in range(10)]
+        self.assertEqual(statuses[:9], [200] * 9)  # setUp already registered once
+        self.assertEqual(statuses[9], 429)
+        self.assertEqual(self.post("/register", "bob", {"room": "one", "agent": "bob", "capabilities": []})[0], 200)
+
 class LimitUnitTests(unittest.TestCase):
     def test_rate_limiter_window(self):
         now = [100.0]
@@ -502,8 +579,10 @@ class SecurityAdminTests(unittest.TestCase):
         st = (self.vault/rel).lstat() if rel else self.vault.lstat()
         return stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid
 
-    def registry(self):
-        return json.loads((self.vault/"secrets/agents.json").read_text())
+    def registry(self, part="tokens"):
+        data = json.loads((self.vault/"secrets/agents.json").read_text())
+        self.assertEqual(data["version"], 2)
+        return data[part]
 
     def test_refuses_root(self):
         if not self.root:
@@ -550,7 +629,8 @@ class SecurityAdminTests(unittest.TestCase):
         for bad in (("--room", "demo", "--agent", "all"), ("--room", "../x", "--agent", "a"), ("--room", "demo")):
             with self.subTest(bad):
                 self.assertNotEqual(self.admin("issue", *bad).returncode, 0)
-        self.assertEqual(list(self.registry().values()), [{"room": "demo", "agent": "codex"}])
+        self.assertEqual([(i["room"], i["agent"]) for i in self.registry().values()], [("demo", "codex")])
+        self.assertEqual([(i["room"], i["agent"]) for i in self.registry("revoked").values()], [("demo", "claude")])
 
     def test_loosened_permissions_are_refused(self):
         self.assertEqual(self.admin("init").returncode, 0)

@@ -17,39 +17,79 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -r requirements-mcp.txt
-      - run: python -m pip install -r requirements-security.txt
+      # One universal hash lock covers Linux/Windows and Python 3.10/3.12
+      # (see the header of requirements-mcp.lock); it includes cryptography.
+      - run: 'python -m pip install --require-hashes --only-binary=:all: -r requirements-mcp.lock'
+      - run: python -m pip check
       - run: python -m unittest discover -s tests -v
 
   dependency-audit:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5 (v5.6.0)
         with:
           python-version: '3.12'
-      - run: python -m pip install -r requirements-mcp.txt -r requirements-security.txt
-      - run: python -m pip check
-      - run: python -m pip install pip-audit
-      - run: python -m pip_audit --strict -r requirements-mcp.txt -r requirements-security.txt
+      - run: 'python -m pip install --require-hashes --only-binary=:all: -r tools/requirements-audit.lock'
+      # Audits every pin of every lock (all markers); exits non-zero on any finding.
+      - run: python tools/audit_locks.py
+      # The resolved runtime environment, as installed from the lock, must be consistent.
+      - run: |
+          python -m venv /tmp/oc-runtime
+          /tmp/oc-runtime/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-mcp.lock
+          /tmp/oc-runtime/bin/python -m pip check
+      - name: Shell syntax and lint
+        run: |
+          bash -n deploy/*.sh tools/*.sh
+          shellcheck deploy/*.sh tools/*.sh
+
   isolated-container:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      - run: |
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 (v4.4.0)
+      - name: Podman environment
+        run: |
           command -v podman
+          podman --version
           podman info --format '{{.Host.Security.Rootless}} {{.Host.CgroupsVersion}}'
-          bash deploy/start-secure.sh
+      # Real fixed-size state filesystem (hosted runners allow passwordless sudo),
+      # so the OC_REQUIRE_STATE_MOUNT fail-closed check stays enabled in CI.
+      - name: Physical quota (admin step, loop-mounted ext4)
+        run: sudo bash deploy/host-setup.sh quota --operator "$(id -un)" --size 256M --image /var/lib/openconsensus-quota/ci-state.img
+      # Builds deploy/Containerfile.secure: digest-pinned base, hash-locked dependencies.
+      - name: Start broker
+        run: bash deploy/start-secure.sh
+      - name: Verify isolation and smoke test
+        run: |
           python3 deploy/verify-isolation.py
           python3 deploy/smoke-private.py
+      - name: Backup and verify (admin venv from the hash lock)
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oc-admin"
+          "$RUNNER_TEMP/oc-admin/bin/python" -m pip install --require-hashes --only-binary=:all: -r requirements-security.lock
+          install -d -m 700 "$RUNNER_TEMP/backups" "$RUNNER_TEMP/keys"
+          "$RUNNER_TEMP/oc-admin/bin/python" deploy/security-admin.py backup --dest "$RUNNER_TEMP/backups"
+          "$RUNNER_TEMP/oc-admin/bin/python" deploy/security-admin.py backup-key --dest "$RUNNER_TEMP/keys"
+          "$RUNNER_TEMP/oc-admin/bin/python" deploy/security-admin.py verify-backup \
+            --from "$(ls -d "$RUNNER_TEMP"/backups/openconsensus-backup-*)" --key "$(ls "$RUNNER_TEMP"/keys/*.key)"
+      - name: Restart persistence
+        run: |
           podman restart openconsensus-secure
           for i in $(seq 1 30); do
-            if python3 deploy/verify-isolation.py; then break; fi
+            if python3 deploy/verify-isolation.py >/dev/null; then break; fi
             sleep 1
           done
           python3 deploy/verify-isolation.py
           python3 deploy/smoke-private.py --check-persistence
+      - name: Clean SIGTERM shutdown
+        run: |
+          podman stop -t 20 openconsensus-secure
+          code="$(podman inspect --format '{{.State.ExitCode}}' openconsensus-secure)"
+          echo "exit code: $code"
+          test "$code" = 0
+          test ! -e "$HOME/.openconsensus-vault/channel/broker.sock"
+          tail -n 3 "$HOME/.openconsensus-vault/state/audit.log"
       - if: always()
         run: |
           podman logs openconsensus-secure || true

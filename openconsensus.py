@@ -35,12 +35,15 @@ class RoomStore:
             """)
     def db(self):
         return sqlite3.connect(self.path, timeout=10)
-    def register(self, room, agent, capabilities):
+    @staticmethod
+    def check_registration(room, agent, capabilities):
         ident(room); ident(agent)
         if agent == "all" or not isinstance(capabilities, list) or len(capabilities) > 50:
             raise ValueError("Invalid agent or capabilities")
         for cap in capabilities:
             ident(cap)
+    def register(self, room, agent, capabilities):
+        self.check_registration(room, agent, capabilities)
         with closing(self.db()) as c, c:
             c.execute("INSERT INTO agents VALUES(?,?,?) ON CONFLICT(room,id) DO UPDATE SET capabilities=excluded.capabilities", (room, agent, json.dumps(capabilities)))
         return {"registered": agent}

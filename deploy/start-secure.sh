@@ -17,13 +17,21 @@ else
   python3 "$ROOT/deploy/security-admin.py" init
   SOCKET_MODE=0600
 fi
+# Physical disk quota (deploy/host-setup.sh quota): refuse to start while the
+# state directory is not its own mount, so a failed mount fails closed instead
+# of letting the database grow on the home filesystem.
+if [[ "${OC_REQUIRE_STATE_MOUNT:-1}" != 0 ]] && ! mountpoint -q "$VAULT/state"; then
+  echo "$VAULT/state is not a separate mount (run deploy/host-setup.sh quota as root,"
+  echo "or set OC_REQUIRE_STATE_MOUNT=0 to start without a physical quota)."
+  exit 1
+fi
 if podman container exists openconsensus-secure; then
   echo "Container exists; inspect before replacement."
   exit 1
 fi
 # Broker limits (optional, operator environment only; defaults in secure_broker.py).
 ENV_ARGS=(-e "OC_SOCKET_MODE=$SOCKET_MODE")
-for name in OC_MAX_CONNECTIONS OC_REQUEST_DEADLINE OC_MAX_DB_BYTES OC_MAX_ROOM_MESSAGES OC_SEND_RATE OC_SEND_WINDOW; do
+for name in OC_MAX_CONNECTIONS OC_REQUEST_DEADLINE OC_MAX_DB_BYTES OC_MAX_ROOM_MESSAGES OC_SEND_RATE OC_SEND_WINDOW OC_RETENTION_DAYS OC_RETENTION_INTERVAL OC_AUDIT; do
   if [[ -n "${!name:-}" ]]; then
     ENV_ARGS+=(-e "$name=${!name}")
   fi
@@ -34,6 +42,7 @@ podman run -d --name openconsensus-secure --pull=never --init \
  --network=none --http-proxy=false --read-only \
  --cap-drop=ALL --security-opt=no-new-privileges \
  --pids-limit=64 --memory=256m --cpus=1 \
+ --restart=on-failure \
  --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
  "${ENV_ARGS[@]}" \
  -v "$VAULT/state:/state:rw,Z" \
@@ -48,13 +57,7 @@ done
 if [[ -n "$TUNNEL_GROUP" ]]; then
   # The group is applied here, on the host side, where the operator really is a
   # member of it. Inside the rootless container the tunnel group is not mapped.
-  for _ in $(seq 1 20); do
-    if [[ -S "$SOCK" ]]; then break; fi
-    sleep 0.5
-  done
-  [[ -S "$SOCK" ]] || { echo "Socket not created; check podman logs openconsensus-secure"; exit 1; }
-  chgrp "$TUNNEL_GROUP" "$SOCK"
-  chmod 0660 "$SOCK"
-  echo "Socket shared with group $TUNNEL_GROUP (0660). After any broker restart, run deploy/verify-isolation.py again."
+  bash "$ROOT/deploy/socket-group.sh" "$SOCK" "$TUNNEL_GROUP"
+  echo "After any broker restart, run deploy/verify-isolation.py again."
 fi
 echo "Check podman logs openconsensus-secure. Private socket: $SOCK"
