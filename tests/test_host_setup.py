@@ -11,13 +11,16 @@ import contextlib
 import importlib.util
 import io
 import os
-import pwd
+import unittest
+try:
+    import pwd
+except ImportError:  # Windows: host-setup.sh is Linux-only
+    raise unittest.SkipTest("POSIX only (needs pwd)")
 import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
-import unittest
 import unittest.mock
 from pathlib import Path
 

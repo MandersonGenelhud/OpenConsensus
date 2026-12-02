@@ -53,7 +53,8 @@ def parse_mountinfo(text):
                        "super_options": set(b[2].split(",")) if len(b) > 2 else set()})
     return mounts
 
-def state_quota_findings(state, home, mountinfo_text, max_bytes, stat=os.stat, statvfs=os.statvfs):
+def state_quota_findings(state, home, mountinfo_text, max_bytes, stat=os.stat, statvfs=None):
+    statvfs = statvfs or os.statvfs  # resolved at call time: os.statvfs does not exist on Windows
     """(ok, label) pairs: state must be its own bounded nodev/nosuid/noexec mount."""
     state = os.path.realpath(state)
     entries = [m for m in parse_mountinfo(mountinfo_text) if m["mount_point"] == state]
@@ -100,6 +101,17 @@ def check_state_quota(base, mountinfo_text=None):
             warn(label)
 
 # ------------------------------------------------------------------ helpers
+def host_process_uids(name):
+    """Host uids of the container's processes (`podman top NAME huser`)."""
+    import pwd
+    uids = set()
+    for line in command("podman", "top", name, "huser").splitlines()[1:]:
+        value = line.strip()
+        if not value:
+            continue
+        uids.add(int(value) if value.isdigit() else pwd.getpwnam(value).pw_uid)
+    return uids
+
 def report(findings, strict=True):
     """Print (ok, label) findings; the first failure stops with exit status 1."""
     for ok, label in findings:
@@ -204,7 +216,7 @@ def container_mount_findings(mountinfo_text):
     return out
 
 # ----------------------------------------------------------- podman inspect
-def inspect_findings(data, expected_binds, uid, gid):
+def inspect_findings(data, expected_binds, uid, gid, host_uids=None):
     """Fields of `podman inspect` (Podman 4.x and 5.x shapes). Missing optional
     fields fall back to the in-container checks, which are authoritative."""
     host = data.get("HostConfig") or {}
@@ -231,9 +243,20 @@ def inspect_findings(data, expected_binds, uid, gid):
         out.append((any(o.startswith("no-new-privileges") for o in secopts), "no-new-privileges in SecurityOpt"))
     user = dig(data, "Config", "User", default="")
     out.append((user in ("%d:%d" % (uid, gid), str(uid)), "container user is the operator %d:%d (got %s)" % (uid, gid, user)))
-    userns = host.get("UsernsMode")
-    if userns:  # empty in some 4.x builds; the uid check above still applies
-        out.append((userns.startswith("keep-id"), "user namespace keep-id (got %s)" % userns))
+    userns = host.get("UsernsMode") or ""
+    if userns.startswith("keep-id"):
+        out.append((True, "user namespace keep-id (got %s)" % userns))
+    elif userns == "host":
+        out.append((False, "user namespace keep-id (got host)"))
+    elif host_uids is not None:
+        # Some Podman builds (e.g. 4.9) report keep-id as "private" or "". What
+        # keep-id guarantees is observable from the host: the broker processes run
+        # under the operator's own host uid, not a subordinate uid.
+        out.append((bool(host_uids) and set(host_uids) == {uid},
+                    "broker processes run as the operator uid on the host (keep-id effect; UsernsMode=%s, host uids %s)"
+                    % (userns or "empty", ",".join(str(u) for u in sorted(host_uids)))))
+    elif userns:
+        out.append((False, "user namespace keep-id (got %s; host uid not checked)" % userns))
     memory = as_int(host.get("Memory"))
     out.append((0 < memory <= 256 * 2**20, "memory limit <= 256 MiB"))
     pids = as_int(host.get("PidsLimit"))
@@ -376,7 +399,7 @@ def main():
         (str(base / "secrets"), "/secrets", False),
         (str(base / "channel"), "/channel", True),
     }
-    report(inspect_findings(data, expected, os.getuid(), os.getgid()))
+    report(inspect_findings(data, expected, os.getuid(), os.getgid(), host_process_uids(NAME)))
     unit = dig(data, "Config", "Labels", "PODMAN_SYSTEMD_UNIT", default="")
     report(restart_findings(data, systemd_restart_value(unit) if unit else None),
            strict=env_flag("OC_REQUIRE_RESTART_POLICY", True))

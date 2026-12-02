@@ -161,6 +161,18 @@ class VerifyFixtureTests(unittest.TestCase):
         over = MOUNTINFO + "1121 1106 0:90 / /secrets rw,nosuid,nodev - tmpfs tmpfs rw\n"
         self.assertIn("/secrets mounted read-only", self.failing(self.v.container_mount_findings(over)))
 
+    def test_keep_id_reported_as_private(self):
+        # Podman 4.9 (Ubuntu 24.04 runners) reports --userns=keep-id as "private".
+        data = inspect_podman5()
+        data["HostConfig"]["UsernsMode"] = "private"
+        self.assert_all(self.v.inspect_findings(data, BINDS, 1000, 1000, {1000}))
+        for label, uids in (("subordinate uid", {100999}), ("mixed", {1000, 100999}), ("no processes", set())):
+            with self.subTest(label):
+                failed = [m for ok, m in self.v.inspect_findings(data, BINDS, 1000, 1000, uids) if not ok]
+                self.assertTrue(any("host uid" in m for m in failed), failed)
+        failed = [m for ok, m in self.v.inspect_findings(data, BINDS, 1000, 1000) if not ok]
+        self.assertTrue(any("host uid not checked" in m for m in failed), failed)
+
     def test_inspect_shapes(self):
         for label, data in (("podman 4.x", inspect_podman4()), ("podman 5.x", inspect_podman5())):
             with self.subTest(label):
