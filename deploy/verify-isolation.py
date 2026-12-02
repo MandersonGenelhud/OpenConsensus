@@ -190,7 +190,11 @@ def cgroup_findings(memory_max, pids_max, cpu_max, memory_limit=256 * 2**20, pid
 
 SYSTEM_MOUNTS = {"/proc", "/sys", "/dev", "/dev/shm", "/dev/mqueue", "/dev/pts", "/sys/fs/cgroup",
                  "/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/run/.containerenv", "/run", "/var/tmp",
-                 "/run/podman-init"}  # catatonit, bind-mounted read-only by --init
+                 "/run/podman-init",  # catatonit, bind-mounted read-only by --init
+                 # --userns=keep-id: Podman writes passwd/group copies with the
+                 # operator's entry into its own run directory and bind-mounts
+                 # those two files (not host files).
+                 "/etc/passwd", "/etc/group"}
 SYSTEM_PREFIXES = ("/proc/", "/sys/", "/dev/")
 
 def container_mount_findings(mountinfo_text):

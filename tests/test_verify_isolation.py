@@ -153,6 +153,12 @@ class VerifyFixtureTests(unittest.TestCase):
         self.assertEqual(self.failing(self.v.container_mount_findings(rw_root)), ["root filesystem mounted read-only"])
         extra = MOUNTINFO + "1120 1098 253:1 /home/op/projects /work rw,nosuid,nodev - ext4 /dev/vda1 rw\n"
         self.assertEqual(self.failing(self.v.container_mount_findings(extra)), ["no extra mounts inside the container (found: /work)"])
+        # keep-id passwd/group copies (seen on Podman 4.9 hosted runners) are expected
+        keepid = MOUNTINFO + ("1121 1098 0:52 /containers/x/userdata/passwd /etc/passwd rw,nosuid,nodev - tmpfs tmpfs rw\n"
+                              "1122 1098 0:52 /containers/x/userdata/group /etc/group rw,nosuid,nodev - tmpfs tmpfs rw\n")
+        self.assertEqual(self.failing(self.v.container_mount_findings(keepid)), [])
+        self.assertEqual(self.failing(self.v.container_mount_findings(keepid + "1123 1098 253:1 /etc /host-etc ro - ext4 /dev/vda1 rw\n")),
+                         ["no extra mounts inside the container (found: /host-etc)"])
         rw_secrets = MOUNTINFO.replace("/secrets ro,", "/secrets rw,")
         self.assertEqual(self.failing(self.v.container_mount_findings(rw_secrets)), ["/secrets mounted read-only"])
         exec_tmp = MOUNTINFO.replace("/tmp rw,nosuid,nodev,noexec,", "/tmp rw,nosuid,nodev,")
