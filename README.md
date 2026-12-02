@@ -24,7 +24,7 @@ python -m pip install --require-hashes --only-binary=:all: -r requirements-mcp.l
 python -m unittest discover -s tests -v
 ```
 
-Read report.json for the simulated responses. Configure your own supported provider in a local copy of examples/providers.example.json. Never commit credentials; use environment variables. API charges and provider terms apply separately.
+Read report.json for the simulated responses. Configure your own supported provider in a local copy of examples/providers.example.json (legacy round runner; the collaboration worker has its own configuration, see docs/COLLABORATION.md). Never commit credentials; use environment variables. API charges and provider terms apply separately.
 
 To start the local broker (POSIX shell):
 ```sh
@@ -42,12 +42,22 @@ Use the same token in a second terminal and follow [the protocol examples](docs/
 - [Integration status](docs/INTEGRATION-STATUS.md) — what is implemented and tested locally versus what still needs validation on the real host.
 - [Engineering audit](docs/AUDIT.md) — verified functionality, risks and remaining work.
 
+## Collaboration engine (experimental)
+
+[docs/COLLABORATION.md](docs/COLLABORATION.md): broker protocol v2 (inbox
+budget with explicit continuation, compact responses, status, long-poll,
+`reply_to`, idempotent sends, ACK, content-addressed artifacts, room board),
+six MCP messaging tools, and `consensus_worker.py`, a separate process that
+runs tasks in rounds with cross review, early stop, budgets, an evidence log
+and a human approval gate, optionally with the OpenAI Responses API as model.
+Tested locally with scripted stub agents and a fake API server only.
+
 ## Roadmap
-1. Verify local Claude Code and Codex adapters using their official CLI interfaces and least privilege.
-2. Integrate persistent message delivery, acknowledgment and controlled agent wake-up.
-3. Implement MCP tools and an A2A adapter where supported.
-4. Add opt-in remote ChatGPT integration or authorized APIs, with clear capability limits.
-5. Add artifact storage with hashes, task dependencies, evidence-based review and cost limits.
+1. Verify local Claude Code and Codex sessions with the six MCP tools and the worker protocol, using their official interfaces and least privilege.
+2. Done locally: persistent delivery with ACK, long-poll wake-up and idempotent sends. Pending: validation on the real host and with real clients.
+3. Add an A2A adapter where supported; consider MCP tools for artifacts.
+4. Validate the GPT worker with a real key, operator prices and restricted egress on the host.
+5. Done locally: artifact storage with hashes, evidence log, cost limits. Pending: task dependencies, a tamper-evident evidence chain.
 6. Add a simple local UI, installer and adapter SDK.
 7. First public collaboration demo: build an independent visual continuity project.
 

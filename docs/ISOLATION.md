@@ -7,7 +7,7 @@ Use a dedicated regular Linux account (no sudo) with rootless Podman configured 
 - Rootless Podman, runtime network disabled, read-only image, no added capabilities, no-new-privileges, CPU/RAM/PID limits. Default seccomp and host MAC policies retained.
 - Three dedicated mounts only: encrypted database, read-only keys/hashed token registry, private Unix socket. No host project directories.
 - AES-256-GCM with random 96-bit nonces and authenticated room/sender/recipient/message sequence. Message bodies encrypted; metadata (agent IDs, timestamps, capabilities) remains readable. The broker decrypts authorized messages; not end-to-end encryption. Keep key and database backups separate (`security-admin.py backup` excludes the key; `backup-key` writes it elsewhere).
-- Individual 256-bit tokens hashed at rest; each is bound to one room and agent. Rotation or revocation takes effect on subsequent requests. API only offers register, agents, send and inbox; no shell, file or fetch routes.
+- Individual 256-bit tokens hashed at rest; each is bound to one room and agent. Rotation or revocation takes effect on subsequent requests. API offers messaging routes only (register, agents, send, inbox, and the protocol v2 routes status, ack, board, board/put, artifact/put, artifact/get described in [COLLABORATION.md](COLLABORATION.md)); no shell, file or fetch routes.
 - No host execution by agents. The legacy round runner/command adapter is not exposed. Future code workers need their own restricted workspace, separate container or VM, without broker keys, host volumes or admin access.
 - A compromised broker, host root, kernel/container escape, leaked credentials or compromised client remain risks. A separate VM is stronger. Authorized recipients can read/copy messages; the network block cannot constrain independent AI clients and tools.
 
@@ -70,12 +70,12 @@ container `/state/audit.log`), rotated at 5 MiB with 3 old files kept
 ```
 
 Fields: time, event (`request`, `busy`, `retention`, `start`, `stop`), route
-(one of the four, otherwise `other`), room and agent **of the authenticated
+(one of the broker routes, otherwise `other`), room and agent **of the authenticated
 token** (absent when authentication failed; never taken from request data),
 HTTP status (or `dropped` when the request deadline cut the connection), `seq`
 for sends, `count` for listings, declared request bytes, duration, and the
 exception class for client errors. Never logged: tokens, token hashes, message
-bodies, capability lists, request paths other than the four routes.
+bodies, artifact content or hashes, board text, capability lists, request paths other than the broker routes.
 
 Why a file on the state filesystem rather than stderr: it is bounded twice (by
 rotation and by the fixed-size state filesystem), it stays on the broker's own
@@ -139,6 +139,8 @@ Set by the operator in the environment of `start-secure.sh` (forwarded to the co
 | `OC_RETENTION_INTERVAL` | 3600 | Seconds between retention passes |
 | `OC_AUDIT` | `file` | `file` = `/state/audit.log` (5 MiB × 3 rotations), `stderr` = container log, `off` |
 | `OC_SOCKET_MODE` | 0600 | Set by `start-secure.sh` (0660 with `OC_TUNNEL_GROUP`) |
+| `OC_MAX_WAITERS` | `OC_MAX_CONNECTIONS`/2 | Concurrent long-poll waits (`wait_seconds`); one per identity; must be below `OC_MAX_CONNECTIONS`. Waits end 1 s before `OC_REQUEST_DEADLINE`, so raise that (e.g. 30) for longer waits |
+| `OC_BOARD_WRITERS` | none | Identities allowed to write the room board, `room:agent` entries separated by `.` |
 
 Message bodies are limited to 100000 bytes of UTF-8 (HTTP 413 above it); the HTTP body cap is derived from it so JSON escaping never causes a rejection. Without `OC_RETENTION_DAYS` nothing is ever deleted, so a full room or database stays full until messages expire or the operator intervenes. The 503 limit is global: anyone who can reach the socket can still occupy all slots, only for up to the deadline per connection. Disk quota for the dedicated account (or a fixed-size volume) is still recommended as a second layer.
 

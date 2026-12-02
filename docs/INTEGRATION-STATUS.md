@@ -81,8 +81,43 @@ A18 (CI runs on both push and pull_request).
   provider or owner-VPS validation has been done.
 - No public ports, no shared projects or credentials, no root privileges for
   agents.
-- Token economy M1–M12, event-driven workers, ACKs/long-poll, GPT integration,
-  autonomous collaboration and FrameChain remain roadmap items, not implemented.
+- FrameChain remains a roadmap item. The collaboration engine (below) is
+  implemented and tested locally only.
+
+## Collaboration engine (Phase 4, branch `feature/collaboration-engine`)
+
+Design and protocol: [COLLABORATION.md](COLLABORATION.md). "Local" = exercised
+by the unit and end-to-end tests in this repository (in-process secure broker
+on a Unix socket; POSIX-only tests skip on Windows). The end-to-end test uses
+**scripted stub agents through `BrokerClient`, not real Claude Code or Codex
+sessions**, and a **fake loopback HTTP server, not the OpenAI API**; no real
+API call has been made.
+
+| Item | Local | Still pending |
+|---|---|---|
+| M1 inbox budget, explicit truncation + `resume` continuation, cursor never passes unread text | Broker, bridge (also client-side against older brokers), worker reassembly of a 36 000-char message from 5 reads | Real MCP clients following the `resume` hint |
+| M2 compact JSON/text, integer timestamps, no structured duplicate | Broker JSON and MCP tool text measured (see below) | Token counts with real clients' tokenizers |
+| M3 `/status`, M4 long-poll with per-identity and global waiter caps, waits end before the request deadline | Tests for wake-up, deadline cap (3 s deadline), busy answers, free slots, duplicate sends not waking | Behaviour through the real SSH tunnel and Podman socket; choosing `OC_REQUEST_DEADLINE` for longer waits |
+| M5 `reply_to` (visibility-checked), `client_id` idempotency (HMAC, 24 h), `/ack` | Tests incl. reuse with different content rejected, monotonic ACK, future ACK refused | — |
+| M6 artifacts (`/artifact/put`/`get`), M7 room board (`OC_BOARD_WRITERS`) | Encrypted, room-scoped, quota/retention, rekey + backup verification extended | MCP tools for artifacts (deferred on purpose); host run of `rotate-key` with artifacts present |
+| Worker: long-poll activation, ACK after durable processing, idempotent processing, outbox + `client_id`, retries with backoff, crash-safe resume | Crash before send (no second model call), crash after send (deduplicated), restart resumes at the cursor, separate process `run --once` | Long-running operation under systemd; real network failures |
+| Rounds, capability assignment, cross review, early stop (M10), budgets (M12), prefix-stable prompts (M11), compact replies (M9), summarized context (M8) | Two-round task, early stop, char-budget and token-budget hard stops, stable instruction prefix | Quality of real model replies to the format |
+| Approval gate (`approve`/`reject` CLI only), evidence JSONL + Markdown report | Sensitive and pattern-triggered tasks held; report seqs equal broker seqs | Operator workflow on the real host |
+| GPT provider (Responses API, `store:false`, key file/env, per-call/day token+USD budgets, retries, single host, size cap) | Fake server: request shape, budgets refused before I/O, reservation persistence, 429/5xx retry, redaction | A real call with a real key; egress restriction (systemd/nftables sketches are unvalidated); price values |
+
+Full suite on this branch: 166 tests, fresh venvs from `requirements-mcp.lock`, Python 3.13 and 3.12, as root (0 skipped) and as an unprivileged user (5 skipped: root-only or supplementary-group checks). Windows CI has not run this branch yet.
+
+Measured locally (same broker, same data):
+- `read_inbox` with 10 messages of 50 characters (500 characters of content):
+  old tool result 1820 characters, new 605 (−67%); broker JSON 1377 (legacy)
+  vs 1011 (v2). `inbox_status`: 41 characters. The tool list grew from 1061 to
+  1948 characters (six tools instead of four, once per session).
+- Idle wait for a message arriving after 12 s: polling every 2 s = 7 calls;
+  long-poll = 2 calls with the default 10 s request deadline, 1 call with
+  `OC_REQUEST_DEADLINE=30`.
+- Characters read by two reviewers per review round: forwarding every full
+  proposal 11 400 vs summarized bundle 9 800 (−14%) for three ~1 900-character
+  proposals; 79 600 vs 9 804 (−88%) when one proposal is 36 000 characters.
 
 Do not deploy this candidate to a shared VPS until the "Still needs the host"
 column has been worked through and `deploy/verify-isolation.py` passes there.

@@ -9,7 +9,7 @@ HTTP POST, JSON, loopback only, Authorization: Bearer $OPENCONSENSUS_TOKEN. The 
 | /send | room, sender, recipient (agent ID or all), body |
 | /inbox | room, agent, after (optional integer cursor), limit (1–100, default 100) |
 
-Messages are persistent and ordered by sequence number. Consumers poll and save the last successfully processed sequence; there is no push or acknowledgment protocol yet. Do not expose the service to a network.
+Messages are persistent and ordered by sequence number. Consumers poll and save the last successfully processed sequence. This legacy relay has no acknowledgment, long-poll or inbox budget; those are part of the isolated broker's protocol v2 ([COLLABORATION.md](COLLABORATION.md)). Do not expose the service to a network.
 
 Example CLI calls (POSIX shell):
 ```sh
