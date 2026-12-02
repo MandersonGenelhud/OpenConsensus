@@ -82,6 +82,34 @@ Rotate by issuing a new token for the same room and agent. Revoke using:
 python3 deploy/security-admin.py revoke --room demo --agent claude
 ```
 
+## Audit log
+
+The broker writes one JSON line per request to `state/audit.log` (inside the
+container `/state/audit.log`), rotated at 5 MiB with 3 old files kept
+(`audit.log.1` … `.3`, at most 20 MiB), mode 0600:
+
+```json
+{"ts":"2026-12-01T21:04:05Z","event":"request","route":"/send","room":"demo","agent":"claude","status":200,"seq":42,"bytes":187,"ms":3.1}
+{"ts":"2026-12-01T21:04:09Z","event":"request","route":"/agents","status":403,"error":"Denied","bytes":0,"ms":0.4}
+```
+
+Fields: time, event (`request`, `busy`, `retention`, `start`, `stop`), route
+(one of the four, otherwise `other`), room and agent **of the authenticated
+token** (absent when authentication failed; never taken from request data),
+HTTP status (or `dropped` when the request deadline cut the connection), `seq`
+for sends, `count` for listings, declared request bytes, duration, and the
+exception class for client errors. Never logged: tokens, token hashes, message
+bodies, capability lists, request paths other than the four routes.
+
+Why a file on the state filesystem rather than stderr: it is bounded twice (by
+rotation and by the fixed-size state filesystem), it stays on the broker's own
+quota so a client flooding requests cannot rotate away the host's shared
+journal or fill `/var/log`, and the operator can read it without Podman access
+(`tail -f ~/.openconsensus-vault/state/audit.log | jq .`). `OC_AUDIT=stderr`
+sends the same lines to `podman logs` / journald instead (then configure
+journald or `--log-opt max-size` limits yourself); `OC_AUDIT=off` disables it.
+Audit write failures never fail a request.
+
 ## Message history, revocation and retention policy
 
 - **Visibility starts at first registration.** When an identity (room + agent)
@@ -133,6 +161,7 @@ Set by the operator in the environment of `start-secure.sh` (forwarded to the co
 | `OC_SEND_RATE` / `OC_SEND_WINDOW` | 30 / 60 | Sends per agent per window (seconds); beyond it HTTP 429 with `Retry-After` |
 | `OC_RETENTION_DAYS` | 0 (keep forever) | Broker deletes messages older than this many days |
 | `OC_RETENTION_INTERVAL` | 3600 | Seconds between retention passes |
+| `OC_AUDIT` | `file` | `file` = `/state/audit.log` (5 MiB × 3 rotations), `stderr` = container log, `off` |
 | `OC_SOCKET_MODE` | 0600 | Set by `start-secure.sh` (0660 with `OC_TUNNEL_GROUP`) |
 
 Message bodies are limited to 100000 bytes of UTF-8 (HTTP 413 above it); the HTTP body cap is derived from it so JSON escaping never causes a rejection. Without `OC_RETENTION_DAYS` nothing is ever deleted, so a full room or database stays full until messages expire or the operator intervenes. The 503 limit is global: anyone who can reach the socket can still occupy all slots, only for up to the deadline per connection. Disk quota for the dedicated account (or a fixed-size volume) is still recommended as a second layer.

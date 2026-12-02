@@ -9,6 +9,7 @@ import socket
 import socketserver
 import sqlite3
 import stat
+import sys
 import threading
 import time
 from collections import deque, namedtuple
@@ -272,43 +273,107 @@ class _DeadlineReader(io.RawIOBase):
         self.sock.settimeout(remaining)
         return self.sock.recv_into(buffer)
 
-def handler(api,deadline=DEFAULTS["request_deadline"]):
+ROUTES=("/register","/agents","/send","/inbox")
+
+class AuditLog:
+    """JSON-lines audit trail. Fields are identifiers, numbers and exception class
+    names only: never a token, token hash, message body or capability list.
+    Room/agent come from the authenticated identity, never from request data."""
+    def __init__(self,write):
+        self.write=write
+        self.lock=threading.Lock()
+    @classmethod
+    def to_file(cls,path,max_bytes=5*2**20,backups=3):
+        import logging.handlers
+        class Private(logging.handlers.RotatingFileHandler):
+            def _open(self):  # 0600 whatever the umask, also after each rotation
+                fd=os.open(self.baseFilename,os.O_WRONLY|os.O_APPEND|os.O_CREAT|getattr(os,"O_NOFOLLOW",0),0o600)
+                return open(fd,self.mode,encoding=self.encoding,errors=self.errors)
+        h=Private(path,maxBytes=max_bytes,backupCount=backups,encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(message)s"))
+        def write(line):
+            h.emit(logging.makeLogRecord({"msg":line,"levelno":logging.INFO,"levelname":"INFO"}))
+        audit=cls(write)
+        audit.close=h.close
+        return audit
+    @classmethod
+    def to_stream(cls,stream):
+        def write(line):
+            stream.write(line+"\n")
+            stream.flush()
+        return cls(write)
+    def close(self):
+        pass
+    def record(self,event,**fields):
+        entry={"ts":time.strftime("%Y-%m-%dT%H:%M:%S",time.gmtime())+"Z","event":event}
+        entry.update({k:v for k,v in fields.items() if v is not None})
+        line=json.dumps(entry,ensure_ascii=True,separators=(",",":"))
+        try:
+            with self.lock:
+                self.write(line)
+        except Exception:
+            pass  # auditing must never break or block request handling
+
+NO_AUDIT=AuditLog(lambda line:None)
+
+def handler(api,deadline=DEFAULTS["request_deadline"],audit=NO_AUDIT):
     class H(BaseHTTPRequestHandler):
         def setup(self):
             super().setup()
             self.rfile.close()  # replace the plain makefile() reader
             self.rfile=io.BufferedReader(_DeadlineReader(self.connection,time.monotonic()+deadline))
+            self.status=None
         def log_message(self,*args):
             pass
         def do_POST(self):
+            started=time.monotonic()
+            rec={"route":self.path if self.path in ROUTES else "other"}
             try:
                 auth=self.headers.get("Authorization","")
                 who=api.authenticate(auth)
+                rec.update(room=who.room,agent=who.agent)
                 size=int(self.headers.get("Content-Length","0"))
                 if self.headers.get("Transfer-Encoding") or size<=0:
                     raise ValueError("Invalid request")
+                rec["bytes"]=size
                 if size>MAX_REQUEST_BYTES:
                     raise TooLarge("Request too large")
                 data=json.loads(self.rfile.read(size))
-                self.out(200,api.call(self.path,auth,data,who))
-            except TimeoutError:
+                result=api.call(self.path,auth,data,who)
+                if isinstance(result,dict) and type(result.get("seq")) is int:
+                    rec["seq"]=result["seq"]
+                elif isinstance(result,list):
+                    rec["count"]=len(result)
+                self.out(200,result)
+            except TimeoutError as e:
+                rec["error"]=type(e).__name__
                 raise  # deadline hit: drop the connection without a response
-            except Denied:
+            except Denied as e:
+                rec["error"]=type(e).__name__
                 self.out(403,{"error":"Access denied"})
-            except TooLarge:
+            except TooLarge as e:
+                rec["error"]=type(e).__name__
                 self.out(413,{"error":"Message too large"})
             except LimitExceeded as e:
+                rec["error"]=type(e).__name__
                 self.out(e.status,{"error":e.message},e.retry_after)
-            except (ValueError,TypeError,KeyError):
+            except (ValueError,TypeError,KeyError,RecursionError) as e:
+                rec["error"]=type(e).__name__
                 self.out(400,{"error":"Invalid request"})
             except sqlite3.OperationalError as e:
+                rec["error"]=type(e).__name__
                 if "full" in str(e).lower():  # the fixed-size state filesystem is full
                     self.out(QuotaExceeded.status,{"error":QuotaExceeded.message})
                 else:
                     self.out(500,{"error":"Request failed"})
-            except Exception:
+            except Exception as e:
+                rec["error"]=type(e).__name__
                 self.out(500,{"error":"Request failed"})
+            finally:
+                audit.record("request",status=self.status or "dropped",
+                             ms=round((time.monotonic()-started)*1000,1),**rec)
         def out(self,status,obj,retry_after=None):
+            self.status=status
             self.connection.settimeout(5)
             raw=json.dumps(obj,ensure_ascii=False).encode()
             self.send_response(status)
@@ -330,11 +395,13 @@ if hasattr(socketserver,"UnixStreamServer"):
     class SecureServer(socketserver.ThreadingMixIn,socketserver.UnixStreamServer):
         """One thread per connection, at most max_connections at a time."""
         daemon_threads=True
-        def __init__(self,path,handler_class,max_connections=DEFAULTS["max_connections"]):
+        def __init__(self,path,handler_class,max_connections=DEFAULTS["max_connections"],audit=NO_AUDIT):
             self.slots=threading.BoundedSemaphore(max_connections)
+            self.audit=audit
             super().__init__(path,handler_class)
         def process_request(self,request,client_address):
             if not self.slots.acquire(blocking=False):
+                self.audit.record("busy",status=503)
                 try:
                     request.setblocking(False)
                     request.send(BUSY)
@@ -353,10 +420,10 @@ if hasattr(socketserver,"UnixStreamServer"):
             finally:
                 self.slots.release()
 
-def make_server(path,api,max_connections=DEFAULTS["max_connections"],deadline=DEFAULTS["request_deadline"],socket_mode=0o600):
+def make_server(path,api,max_connections=DEFAULTS["max_connections"],deadline=DEFAULTS["request_deadline"],socket_mode=0o600,audit=NO_AUDIT):
     if socket_mode not in (0o600,0o660):
         raise ValueError("Socket mode must be 0600 or 0660")
-    server=SecureServer(str(path),handler(api,deadline),max_connections)
+    server=SecureServer(str(path),handler(api,deadline,audit),max_connections,audit)
     os.chmod(path,socket_mode)
     return server
 
@@ -380,6 +447,9 @@ def settings_from_env(environ):
         if not raw.isdigit() or int(raw)>36500:
             raise SystemExit(name+" must be an integer from 0 (keep forever) to 36500")
         return int(raw)
+    audit=environ.get("OC_AUDIT","file").strip() or "file"
+    if audit not in ("file","stderr","off"):
+        raise SystemExit("OC_AUDIT must be file, stderr or off")
     mode=environ.get("OC_SOCKET_MODE","0600").strip()
     if mode not in ("0600","0660"):
         raise SystemExit("OC_SOCKET_MODE must be 0600 or 0660")
@@ -391,6 +461,7 @@ def settings_from_env(environ):
             "send_window":number("OC_SEND_WINDOW",DEFAULTS["send_window"]),
             "retention_days":days("OC_RETENTION_DAYS",DEFAULTS["retention_days"]),
             "retention_interval":number("OC_RETENTION_INTERVAL",DEFAULTS["retention_interval"]),
+            "audit":audit,
             "socket_mode":int(mode,8)}
 
 def main():
@@ -407,18 +478,28 @@ def main():
                 path.unlink()
             else:
                 raise RuntimeError("Broker already active")
+    if cfg["audit"]=="file":
+        audit=AuditLog.to_file("/state/audit.log")
+    elif cfg["audit"]=="stderr":
+        audit=AuditLog.to_stream(sys.stderr)
+    else:
+        audit=NO_AUDIT
     store=EncryptedStore("/state/secure.sqlite3",Path("/secrets/data.key").read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
     api=ScopedAPI(store,"/secrets/agents.json",cfg["send_rate"],cfg["send_window"])
     retention=None
     if cfg["retention_days"]:
-        retention=Retention(store,cfg["retention_days"],cfg["retention_interval"])
+        retention=Retention(store,cfg["retention_days"],cfg["retention_interval"],
+                            on_purge=lambda n,error=None:audit.record("retention",count=n,error=error,days=cfg["retention_days"]))
         retention.start()
-    with make_server(path,api,cfg["max_connections"],cfg["request_deadline"],cfg["socket_mode"]) as server:
+    audit.record("start",retention_days=cfg["retention_days"])
+    with make_server(path,api,cfg["max_connections"],cfg["request_deadline"],cfg["socket_mode"],audit) as server:
         try:
             server.serve_forever()
         finally:
             if retention:
                 retention.stop()
             path.unlink(missing_ok=True)
+            audit.record("stop")
+            audit.close()
 if __name__=="__main__":
     main()
