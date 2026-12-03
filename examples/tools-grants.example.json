@@ -1,0 +1,6 @@
+{"schema": "oc.tools.grants/1",
+ "principals": {
+  "studio/claude": {"tools": {"ffmpeg": {"operations": "*", "require_approval": ["transcode"]}},
+                    "budget": {"jobs_per_day": 50, "cpu_seconds_per_day": 600, "output_mb_per_day": 512,
+                               "result_chars_per_day": 50000, "max_concurrent": 2}},
+  "studio/codex": {"tools": {"ffmpeg": {"operations": ["probe", "thumbnail"]}}}}}

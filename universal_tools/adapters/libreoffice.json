@@ -1,0 +1,20 @@
+{
+  "schema": "oc.tools.adapter/1", "id": "libreoffice", "title": "LibreOffice (headless conversion)", "kind": "cli",
+  "status": "prepared", "version": "0.9.0",
+  "summary": "Convert documents with soffice --headless --convert-to. Prepared: enable after the operator's own backend test.",
+  "license": {"manifest": "MIT (OpenConsensus)", "backend": "LibreOffice is MPL-2.0 (parts LGPL-3.0-or-later). Not bundled."},
+  "attribution": [{"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0", "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43", "note": "Invocation flags (--headless --norestore --nolockcheck, private UserInstallation profile) follow libreoffice/agent-harness utils/lo_backend.py. No code copied."},
+                  {"project": "LibreOffice", "url": "https://www.libreoffice.org/", "license": "MPL-2.0"}],
+  "backend": {"executables": {"soffice": "soffice"}},
+  "limits": {"timeout_s": 180, "cpu_s": 180, "memory_mb": 3072, "max_output_bytes": 268435456, "max_inputs": 1},
+  "discovery": {"version": ["{exe:soffice}", "--headless", "--version"]},
+  "operations": {
+    "to_pdf": {
+      "effect": "create", "summary": "Document (ODT/DOCX/TXT/...) to PDF.",
+      "inputs": {"document": {"media": ["application/vnd.oasis.opendocument.text", "text/plain", "application/octet-stream"]}},
+      "argv": ["{exe:soffice}", "--headless", "--norestore", "--nolockcheck", "--nodefault", "--nologo",
+               "-env:UserInstallation=file:///tmp/oc-lo-profile", "--convert-to", "pdf", "--outdir", ".", "{in:document}"],
+      "outputs": {"document.pdf": {"media": "application/pdf", "produced_as": "in-document.pdf"}}
+    }
+  }
+}

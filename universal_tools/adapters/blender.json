@@ -1,0 +1,23 @@
+{
+  "schema": "oc.tools.adapter/1", "id": "blender", "title": "Blender (background render)", "kind": "cli",
+  "status": "prepared", "version": "0.9.0",
+  "summary": "Render one frame of a .blend in background mode with auto-run scripts disabled. No generated Python.",
+  "license": {"manifest": "MIT (OpenConsensus)", "backend": "Blender is GPL-2.0-or-later. Not bundled."},
+  "attribution": [{"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0", "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43", "note": "Studied blender/agent-harness. Deliberately NOT reused: it generates bpy code from object names without escaping (code injection). This adapter only uses fixed CLI flags."},
+                  {"project": "Blender", "url": "https://www.blender.org/", "license": "GPL-2.0-or-later"}],
+  "backend": {"executables": {"blender": "blender"}},
+  "limits": {"timeout_s": 900, "cpu_s": 1800, "memory_mb": 8192, "max_output_bytes": 268435456, "max_inputs": 1},
+  "discovery": {"version": ["{exe:blender}", "--factory-startup", "--version"]},
+  "operations": {
+    "render_frame": {
+      "effect": "create", "summary": "Render frame N of the scene to PNG (Cycles/EEVEE as saved in the file).",
+      "inputs": {"scene": {"media": ["application/x-blender"]}},
+      "params": {"frame": {"type": "integer", "min": 0, "max": 100000, "default": 1}},
+      "argv": ["{exe:blender}", "--background", "--factory-startup", "--disable-autoexec", "-noaudio", "{in:scene}",
+               "--render-output", "//out-frame####", "--render-format", "PNG", "--use-extension", "1",
+               "--render-frame", "{param:frame}"],
+      "outputs": {"frame.png": {"media": "image/png", "produced_as": "out-frame0001.png"}}
+    }
+  },
+  "notes": {"todo": "produced_as is only right for frame 1; real test must confirm naming and switch to a fixed single-frame name before enabling."}
+}

@@ -1,0 +1,30 @@
+OpenConsensus
+Copyright (c) 2026 MandersonGenelhud. Licensed under the MIT License (see LICENSE).
+
+Third-party works referenced by the universal tools layer (universal_tools/)
+--------------------------------------------------------------------------
+
+CLI-Anything - https://github.com/HKUDS/CLI-Anything
+  Copyright the CLI-Anything authors (Yuhao Yang, Tianyu Fan, Chao Huang et al.).
+  Licensed under the Apache License, Version 2.0.
+  Studied at commit 34f519533bc175d2fe287ab8316b0dd99bb9cc43. OpenConsensus reuses
+  its methodology (cli-anything-plugin/HARNESS.md: drive the real backend, verify
+  real output, document each harness) and the invocation shapes of several
+  harnesses, named in each adapter manifest's "attribution" block. No CLI-Anything
+  source code is copied or vendored. If code is ever vendored, its Apache-2.0
+  license text and notices must be kept with it and modifications marked.
+  Citation: Yang, Fan, Huang. "CLI-Anything: Towards Agent-Native Computer Use"
+  (2026), arXiv:2606.03854.
+
+Programs driven by adapters (not bundled; installed by the operator, each under
+its own license):
+  FFmpeg       LGPL-2.1-or-later (GPL-2.0-or-later for builds with GPL parts such as libx264)
+  LibreOffice  MPL-2.0 (parts LGPL-3.0-or-later)
+  Blender      GPL-2.0-or-later
+  GIMP         GPL-3.0-or-later
+  Inkscape     GPL-2.0-or-later
+  SoX          GPL-2.0-or-later / LGPL      Audacity  GPL-3.0-or-later
+  ComfyUI      GPL-3.0 (models carry their own licenses)
+
+OpenConsensus talks to these programs only as separate processes or over
+their network API; it does not link to them.

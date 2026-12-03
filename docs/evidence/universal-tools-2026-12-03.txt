@@ -1,0 +1,317 @@
+OpenConsensus universal tools - evidence run (real programs, no mocks)
+date: 2026-12-03T04:23:49Z  kernel: Linux 6.18.44-fc-v1157  Python 3.13.18
+ffmpeg: ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers
+podman: podman version 4.9.3  image: e1e636cb02e14d612f1772591e00ea1b5a13506268d5b089042cb6455a931f59
+
+$ python -m universal_tools --sandbox local catalog
+[
+ {
+  "id": "audacity",
+  "kind": "cli",
+  "status": "prepared",
+  "ops": [
+   "fade",
+   "normalize"
+  ],
+  "sha256": "2b6494cbb500764e4e6a2e6ff712f303029a6a23c43e95978b356779135d3674",
+  "backend_license": "SoX is GPL-2.0-or-later / LGPL; Audacity is GPL-3.0-or-later. Not bundled."
+ },
+ {
+  "id": "blender",
+  "kind": "cli",
+  "status": "prepared",
+  "ops": [
+   "render_frame"
+  ],
+  "sha256": "a5c197b07f7178329edae18561aa68ee5f6cf14ae5aac425a023de23d0b5af7f",
+  "backend_license": "Blender is GPL-2.0-or-later. Not bundled."
+ },
+ {
+  "id": "comfyui",
+  "kind": "api",
+  "status": "prepared",
+  "ops": [
+   "history",
+   "queue",
+   "submit_workflow",
+   "system_stats"
+  ],
+  "sha256": "4a1484c20523fce831833a5e4dae30ec3ae4e8a566066843efb82e6c2ac90d7f",
+  "backend_license": "ComfyUI is GPL-3.0. Models have their own licenses. Not bundled."
+ },
+ {
+  "id": "ffmpeg",
+  "kind": "cli",
+  "status": "enabled",
+  "ops": [
+   "extract_audio",
+   "gif",
+   "probe",
+   "test_pattern",
+   "thumbnail",
+   "transcode",
+   "trim"
+  ],
+  "sha256": "0634b87f274ef60ef5321aceb889daf62ae5ad6b0bb17d2023db98e22ab5a620",
+  "backend_license": "FFmpeg is LGPL-2.1-or-later; builds with libx264 and other --enable-gpl components are GPL-2.0-or-later. Not bundled: installed by the operator from the distribution or the container image."
+ },
+ {
+  "id": "gimp",
+  "kind": "cli",
+  "status": "prepared",
+  "ops": [
+   "scale_png"
+  ],
+  "sha256": "ed6594b5d1e0eab8df53ee9319caf46408a27b9b79cd4eff32c73506fd016857",
+  "backend_license": "GIMP is GPL-3.0-or-later. Not bundled."
+ },
+ {
+  "id": "inkscape",
+  "kind": "cli",
+  "status": "prepared",
+  "ops": [
+   "to_pdf",
+   "to_png"
+  ],
+  "sha256": "c791563eeb173799544b55071918bd146001dc1a447c5328503873fde58b0b97",
+  "backend_license": "Inkscape is GPL-2.0-or-later. Not bundled."
+ },
+ {
+  "id": "libreoffice",
+  "kind": "cli",
+  "status": "prepared",
+  "ops": [
+   "to_pdf"
+  ],
+  "sha256": "ff15a14bc518661630942c9d45ba8124f78dc0bb4561ea084bd3ab26a779c803",
+  "backend_license": "LibreOffice is MPL-2.0 (parts LGPL-3.0-or-later). Not bundled."
+ }
+]
+
+$ python -m universal_tools --sandbox local discover ffmpeg
+{
+ "tool": "ffmpeg",
+ "capabilities": {
+  "version": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers",
+  "encoders": 223,
+  "decoders": 533,
+  "filters": 555
+ },
+ "operations": {
+  "probe": {
+   "available": true,
+   "missing": []
+  },
+  "test_pattern": {
+   "available": true,
+   "missing": []
+  },
+  "thumbnail": {
+   "available": true,
+   "missing": []
+  },
+  "transcode": {
+   "available": true,
+   "missing": []
+  },
+  "trim": {
+   "available": true,
+   "missing": []
+  },
+  "extract_audio": {
+   "available": true,
+   "missing": []
+  },
+  "gif": {
+   "available": true,
+   "missing": []
+  }
+ },
+ "isolation": {
+  "backend": "local",
+  "network": "netns-root",
+  "uid": 65534,
+  "rlimits": true,
+  "filesystem": "host-visible (development only)"
+ }
+}
+
+$ python -m universal_tools --sandbox local run studio claude ffmpeg test_pattern --params {"seconds": 3, "size": "640x360"}
+job_0c5349dd55e2de5d ffmpeg.test_pattern succeeded
+usage wall=264ms cpu=472ms out=291115B
+out video.mp4 artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70 video/mp4 291115B
+
+$ python -m universal_tools --sandbox local run studio claude ffmpeg probe --inputs {"input": "artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"}
+job_fa002ebd23bc129b ffmpeg.probe succeeded
+usage wall=62ms cpu=51ms out=0B
+out stdout.json artifact:sha256:abd068c9a75dddcfcbe8a476b3e33febdef7b57659c69a23068c9b8adfaa4c6a application/json 3045B
+format=mov,mp4,m4a,3gp,3g2,mj2 duration=3.000000s size=291115B bitrate=776306
+#0 video h264 640x360 yuv420p fps=25/1
+#1 audio aac 44100Hz ch=1
+
+$ python -m universal_tools --sandbox local run studio claude ffmpeg thumbnail --params {"at_seconds": 1.5, "width": 320} --inputs {"input": "artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"}
+job_164a0d23e5336881 ffmpeg.thumbnail succeeded
+usage wall=103ms cpu=123ms out=22071B
+out frame.png artifact:sha256:007788ef9051b267ed8eec74b2fbcc38d8e4449303d88925200b35df3bf1c1da image/png 22071B
+
+$ python -m universal_tools --sandbox container run studio claude ffmpeg gif --params {"duration": 2, "width": 240} --inputs {"input": "artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"}
+job_dac39e701e96bb9e ffmpeg.gif succeeded
+usage wall=616ms cpu=616ms out=127350B
+out preview.gif artifact:sha256:a0639cc43b271041895e97edc7791f4d2b2a97bb8f9b01f69d65cda6e4a9399f image/gif 127350B
+
+# transcode is marked require_approval for claude in the grants: it must wait
+
+$ python -m universal_tools --sandbox container run studio claude ffmpeg transcode --params {"height": 240} --inputs {"input": "artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"}
+{"job": "job_5f6b8b8515b887c4", "status": "pending_approval", "tool": "ffmpeg", "op": "transcode", "note": "waiting for a human approval"}
+
+# codex is only granted probe and thumbnail: transcode must be refused
+
+$ python -m universal_tools --sandbox local run studio codex ffmpeg transcode --inputs {"input": "artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"}
+DENIED: tool not permitted
+
+$ python -m universal_tools approvals
+[
+ {
+  "id": "apr_6f5aa261c4b27c7f",
+  "job_id": "job_5f6b8b8515b887c4",
+  "intent_hash": "ed7fb906318195c4bb617ebd6aa86338d3fd33ec71c0a1dfd05ae83712bcf3ab",
+  "status": "pending",
+  "created": 1796271831.5041203,
+  "expires": 1796275431.5041203,
+  "decided_by": null,
+  "decided_at": null,
+  "reason": null,
+  "job": {
+   "agent": "claude",
+   "inputs": {
+    "input": "artifact:sha256:cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"
+   },
+   "manifest_sha256": "0634b87f274ef60ef5321aceb889daf62ae5ad6b0bb17d2023db98e22ab5a620",
+   "op": "transcode",
+   "params": {
+    "audio_kbps": 128,
+    "crf": 23,
+    "height": 240,
+    "preset": "veryfast"
+   },
+   "room": "studio",
+   "tool": "ffmpeg",
+   "v": "oc.tools.intent/1"
+  }
+ }
+]
+
+# the human operator approves on the CLI (the panel offers the same button)
+
+$ python -m universal_tools --sandbox container approve apr_6f5aa261c4b27c7f --reason evidence run: approved by the operator
+{
+ "job": "job_5f6b8b8515b887c4",
+ "status": "succeeded",
+ "tool": "ffmpeg",
+ "op": "transcode"
+}
+
+$ python -m universal_tools jobs
+[
+ {
+  "id": "job_5f6b8b8515b887c4",
+  "room": "studio",
+  "agent": "claude",
+  "tool": "ffmpeg",
+  "op": "transcode",
+  "status": "succeeded",
+  "usage": {
+   "cpu_ms": 716,
+   "out_bytes": 131335,
+   "wall_ms": 716
+  },
+  "error": null
+ },
+ {
+  "id": "job_dac39e701e96bb9e",
+  "room": "studio",
+  "agent": "claude",
+  "tool": "ffmpeg",
+  "op": "gif",
+  "status": "succeeded",
+  "usage": {
+   "cpu_ms": 616,
+   "out_bytes": 127350,
+   "wall_ms": 616
+  },
+  "error": null
+ },
+ {
+  "id": "job_164a0d23e5336881",
+  "room": "studio",
+  "agent": "claude",
+  "tool": "ffmpeg",
+  "op": "thumbnail",
+  "status": "succeeded",
+  "usage": {
+   "cpu_ms": 123,
+   "out_bytes": 22071,
+   "wall_ms": 103
+  },
+  "error": null
+ },
+ {
+  "id": "job_fa002ebd23bc129b",
+  "room": "studio",
+  "agent": "claude",
+  "tool": "ffmpeg",
+  "op": "probe",
+  "status": "succeeded",
+  "usage": {
+   "cpu_ms": 51,
+   "out_bytes": 0,
+   "wall_ms": 62
+  },
+  "error": null
+ },
+ {
+  "id": "job_0c5349dd55e2de5d",
+  "room": "studio",
+  "agent": "claude",
+  "tool": "ffmpeg",
+  "op": "test_pattern",
+  "status": "succeeded",
+  "usage": {
+   "cpu_ms": 472,
+   "out_bytes": 291115,
+   "wall_ms": 264
+  },
+  "error": null
+ }
+]
+
+$ python -m universal_tools usage
+[
+ {
+  "room": "studio",
+  "agent": "claude",
+  "day": "2026-12-03",
+  "jobs": 5,
+  "cpu_ms": 1978,
+  "wall_ms": 1761,
+  "out_bytes": 571871,
+  "result_chars": 932
+ }
+]
+
+# audit log: identifiers, hashes and statuses only (no parameters, no contents, no tokens)
+
+$ python -m universal_tools audit
+{"agent": "claude", "approval": false, "effect": "create", "event": "submit", "inputs": [], "intent": "b8dfcad6c03c24aa10e4d796482d9d34140b959c563ad30295ba0291a8d5feaf", "job": "job_0c5349dd55e2de5d", "op": "test_pattern", "room": "studio", "t": 1796271830, "tool": "ffmpeg"}
+{"cpu_ms": 472, "event": "finished", "job": "job_0c5349dd55e2de5d", "out_bytes": 291115, "outputs": ["cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"], "status": "succeeded", "t": 1796271830, "wall_ms": 264}
+{"agent": "claude", "approval": false, "effect": "read", "event": "submit", "inputs": ["cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"], "intent": "92f01341c5e010c03e3a9fbf0737fc1874cf417d842ce918ec49c1a337c9eb1d", "job": "job_fa002ebd23bc129b", "op": "probe", "room": "studio", "t": 1796271830, "tool": "ffmpeg"}
+{"cpu_ms": 51, "event": "finished", "job": "job_fa002ebd23bc129b", "out_bytes": 0, "outputs": ["abd068c9a75dddcfcbe8a476b3e33febdef7b57659c69a23068c9b8adfaa4c6a"], "status": "succeeded", "t": 1796271830, "wall_ms": 62}
+{"agent": "claude", "approval": false, "effect": "create", "event": "submit", "inputs": ["cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"], "intent": "044dcf9a71d45ebb520db6b358d978d1b47ffc6809cfc7f2a9af3874469b02ee", "job": "job_164a0d23e5336881", "op": "thumbnail", "room": "studio", "t": 1796271830, "tool": "ffmpeg"}
+{"cpu_ms": 123, "event": "finished", "job": "job_164a0d23e5336881", "out_bytes": 22071, "outputs": ["007788ef9051b267ed8eec74b2fbcc38d8e4449303d88925200b35df3bf1c1da"], "status": "succeeded", "t": 1796271830, "wall_ms": 103}
+{"agent": "claude", "approval": false, "effect": "create", "event": "submit", "inputs": ["cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"], "intent": "ba60de2ffed280b4485f70f4c3526b4133dfeb0d2b4bf2502ffd662c14edd6a9", "job": "job_dac39e701e96bb9e", "op": "gif", "room": "studio", "t": 1796271830, "tool": "ffmpeg"}
+{"cpu_ms": 616, "event": "finished", "job": "job_dac39e701e96bb9e", "out_bytes": 127350, "outputs": ["a0639cc43b271041895e97edc7791f4d2b2a97bb8f9b01f69d65cda6e4a9399f"], "status": "succeeded", "t": 1796271831, "wall_ms": 616}
+{"agent": "claude", "approval": true, "effect": "create", "event": "submit", "inputs": ["cc15f38bc63929f3676ab2e57cc976a842abb487e014e09a3600ef7ee3c16a70"], "intent": "ed7fb906318195c4bb617ebd6aa86338d3fd33ec71c0a1dfd05ae83712bcf3ab", "job": "job_5f6b8b8515b887c4", "op": "transcode", "room": "studio", "t": 1796271831, "tool": "ffmpeg"}
+{"approval": "apr_6f5aa261c4b27c7f", "event": "approval_requested", "job": "job_5f6b8b8515b887c4", "t": 1796271831}
+{"agent": "codex", "event": "deny", "reason": "not_granted", "room": "studio", "t": 1796271831}
+{"actor": "root@cli", "approval": "apr_6f5aa261c4b27c7f", "event": "approved", "intent": "ed7fb906318195c4bb617ebd6aa86338d3fd33ec71c0a1dfd05ae83712bcf3ab", "job": "job_5f6b8b8515b887c4", "t": 1796271831}
+{"cpu_ms": 716, "event": "finished", "job": "job_5f6b8b8515b887c4", "out_bytes": 131335, "outputs": ["d6c299376c5edd4434b9e7ef7402948843e23ac8e3fc0c1ea89cbe791b8c11cf"], "status": "succeeded", "t": 1796271832, "wall_ms": 716}

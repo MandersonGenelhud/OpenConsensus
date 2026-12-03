@@ -1,0 +1,12 @@
+# OpenConsensus universal tools: FFmpeg executor image (run with --network=none).
+# Base pinned by digest (Ubuntu 24.04 "noble"; index digest as served by Docker Hub
+# and its mirror.gcr.io mirror). Packages come from the Ubuntu archive, whose
+# signatures apt verifies. After building, record the image ID in the evidence;
+# production manifests should pin the pushed image by digest.
+FROM docker.io/library/ubuntu@sha256:261d8cb462e9e7dba34577fd5e443220b1d9cc650157958bbab4523a5c5124e2
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ffmpeg \
+ && rm -rf /var/lib/apt/lists/*
+USER 65534:65534
+WORKDIR /work
+CMD ["ffmpeg", "-hide_banner", "-version"]

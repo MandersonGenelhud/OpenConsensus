@@ -1,0 +1,28 @@
+{
+  "schema": "oc.tools.adapter/1", "id": "inkscape", "title": "Inkscape (SVG export)", "kind": "cli",
+  "status": "prepared", "version": "0.9.0",
+  "summary": "Export an SVG to PNG or PDF with Inkscape 1.x command line.",
+  "license": {"manifest": "MIT (OpenConsensus)", "backend": "Inkscape is GPL-2.0-or-later. Not bundled."},
+  "attribution": [{"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0", "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43", "note": "Export flags follow inkscape/agent-harness utils/inkscape_backend.py. No code copied."},
+                  {"project": "Inkscape", "url": "https://inkscape.org/", "license": "GPL-2.0-or-later"}],
+  "backend": {"executables": {"inkscape": "inkscape"}},
+  "limits": {"timeout_s": 120, "cpu_s": 120, "memory_mb": 2048, "max_inputs": 1},
+  "discovery": {"version": ["{exe:inkscape}", "--version"]},
+  "operations": {
+    "to_png": {
+      "effect": "create", "summary": "Rasterize an SVG at a pixel width.",
+      "inputs": {"drawing": {"media": ["image/svg+xml"]}},
+      "params": {"width": {"type": "integer", "min": 16, "max": 8192, "default": 1024}},
+      "argv": ["{exe:inkscape}", "{in:drawing}", "--export-type=png", "--export-filename={out:image.png}",
+               "--export-width={param:width}"],
+      "outputs": {"image.png": {"media": "image/png"}}
+    },
+    "to_pdf": {
+      "effect": "create", "summary": "SVG to vector PDF.",
+      "inputs": {"drawing": {"media": ["image/svg+xml"]}},
+      "argv": ["{exe:inkscape}", "{in:drawing}", "--export-type=pdf", "--export-filename={out:drawing.pdf}"],
+      "outputs": {"drawing.pdf": {"media": "application/pdf"}}
+    }
+  },
+  "notes": {"security": "SVG may reference external files/URLs; the container sandbox has no network and only the workspace mounted."}
+}

@@ -1,0 +1,28 @@
+{
+  "schema": "oc.tools.adapter/1", "id": "audacity", "title": "Audacity-style audio editing (SoX backend)", "kind": "cli",
+  "status": "prepared", "version": "0.9.0",
+  "summary": "Audacity has no headless CLI. Like CLI-Anything, the offline operations use SoX; driving Audacity itself (mod-script-pipe) belongs to the GUI adapter family.",
+  "license": {"manifest": "MIT (OpenConsensus)", "backend": "SoX is GPL-2.0-or-later / LGPL; Audacity is GPL-3.0-or-later. Not bundled."},
+  "attribution": [{"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0", "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43", "note": "audacity/agent-harness uses sox (utils/sox_backend.py), not Audacity. Same choice here, stated honestly. No code copied."},
+                  {"project": "SoX", "url": "https://sourceforge.net/projects/sox/", "license": "GPL-2.0-or-later"}],
+  "backend": {"executables": {"sox": "sox"}},
+  "limits": {"timeout_s": 120, "cpu_s": 120, "memory_mb": 1024, "max_inputs": 1},
+  "discovery": {"version": ["{exe:sox}", "--version"]},
+  "operations": {
+    "normalize": {
+      "effect": "create", "summary": "Peak-normalize to a dBFS level.",
+      "inputs": {"audio": {"media": ["audio/wav", "audio/flac", "audio/ogg"]}},
+      "params": {"peak_db": {"type": "number", "min": -30, "max": 0, "default": -1}},
+      "argv": ["{exe:sox}", "{in:audio}", "{out:audio.wav}", "norm", "{param:peak_db}"],
+      "outputs": {"audio.wav": {"media": "audio/wav"}}
+    },
+    "fade": {
+      "effect": "create", "summary": "Fade in and out (seconds).",
+      "inputs": {"audio": {"media": ["audio/wav", "audio/flac", "audio/ogg"]}},
+      "params": {"fade_in": {"type": "number", "min": 0, "max": 60, "default": 0.5},
+                 "fade_out": {"type": "number", "min": 0, "max": 60, "default": 0.5}},
+      "argv": ["{exe:sox}", "{in:audio}", "{out:audio.wav}", "fade", "t", "{param:fade_in}", "-0", "{param:fade_out}"],
+      "outputs": {"audio.wav": {"media": "audio/wav"}}
+    }
+  }
+}

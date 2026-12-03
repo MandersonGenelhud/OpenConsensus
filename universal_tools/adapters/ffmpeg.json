@@ -1,0 +1,127 @@
+{
+  "schema": "oc.tools.adapter/1",
+  "id": "ffmpeg",
+  "title": "FFmpeg / FFprobe",
+  "kind": "cli",
+  "status": "enabled",
+  "version": "1.0.0",
+  "summary": "Inspect, cut, convert and render audio/video with the real FFmpeg binaries. New artifacts only; inputs are never modified.",
+  "license": {
+    "manifest": "MIT (OpenConsensus)",
+    "backend": "FFmpeg is LGPL-2.1-or-later; builds with libx264 and other --enable-gpl components are GPL-2.0-or-later. Not bundled: installed by the operator from the distribution or the container image."
+  },
+  "attribution": [
+    {"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0",
+     "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43",
+     "note": "Method only (HARNESS.md: use the real backend, verify real output with ffprobe). The ffprobe invocation shape mirrors shotcut/agent-harness core/media.py. No code copied."},
+    {"project": "FFmpeg", "url": "https://ffmpeg.org/", "license": "LGPL-2.1-or-later / GPL-2.0-or-later"}
+  ],
+  "backend": {
+    "executables": {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe"},
+    "container": {"image": "localhost/openconsensus-tools-ffmpeg:1", "local_build": "deploy/Containerfile.tools-ffmpeg"}
+  },
+  "limits": {"timeout_s": 300, "cpu_s": 600, "memory_mb": 2048, "max_output_bytes": 536870912, "max_stdout_bytes": 2097152, "max_inputs": 2},
+  "discovery": {
+    "version": ["{exe:ffmpeg}", "-hide_banner", "-version"],
+    "encoders": ["{exe:ffmpeg}", "-hide_banner", "-encoders"],
+    "decoders": ["{exe:ffmpeg}", "-hide_banner", "-decoders"],
+    "filters": ["{exe:ffmpeg}", "-hide_banner", "-filters"]
+  },
+  "operations": {
+    "probe": {
+      "effect": "read",
+      "summary": "Container, duration and streams of a media artifact (ffprobe JSON).",
+      "inputs": {"input": {"media": ["video/*", "audio/*", "image/*"]}},
+      "argv": ["{exe:ffprobe}", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "{in:input}"],
+      "result": {"stdout": "json"},
+      "limits": {"timeout_s": 60, "cpu_s": 60, "memory_mb": 1024}
+    },
+    "test_pattern": {
+      "effect": "create",
+      "summary": "Synthetic H.264/AAC MP4 (testsrc2 + sine tone); needs no input.",
+      "requires": {"encoders": ["libx264", "aac"], "filters": ["testsrc2", "sine"]},
+      "params": {
+        "seconds": {"type": "number", "min": 0.5, "max": 60, "default": 3},
+        "size": {"type": "enum", "choices": ["320x240", "640x360", "1280x720", "1920x1080"], "default": "640x360"},
+        "fps": {"type": "integer", "min": 1, "max": 60, "default": 25},
+        "tone_hz": {"type": "integer", "min": 20, "max": 20000, "default": 440}
+      },
+      "argv": ["{exe:ffmpeg}", "-nostdin", "-hide_banner", "-loglevel", "error",
+               "-f", "lavfi", "-i", "testsrc2=size={param:size}:rate={param:fps}:duration={param:seconds}",
+               "-f", "lavfi", "-i", "sine=frequency={param:tone_hz}:duration={param:seconds}",
+               "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+               "-movflags", "+faststart", "{out:video.mp4}"],
+      "outputs": {"video.mp4": {"media": "video/mp4"}}
+    },
+    "thumbnail": {
+      "effect": "create",
+      "summary": "One PNG frame at a timestamp, scaled to a width.",
+      "inputs": {"input": {"media": ["video/*", "image/*"]}},
+      "params": {
+        "at_seconds": {"type": "number", "min": 0, "max": 86400, "default": 0},
+        "width": {"type": "integer", "min": 16, "max": 3840, "default": 640}
+      },
+      "argv": ["{exe:ffmpeg}", "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", "{param:at_seconds}",
+               "-i", "{in:input}", "-frames:v", "1", "-vf", "scale={param:width}:-2", "{out:frame.png}"],
+      "outputs": {"frame.png": {"media": "image/png", "max_bytes": 33554432}}
+    },
+    "transcode": {
+      "effect": "create",
+      "summary": "Re-encode to H.264/AAC MP4 with a quality (CRF), preset and maximum height.",
+      "requires": {"encoders": ["libx264", "aac"]},
+      "inputs": {"input": {"media": ["video/*"]}},
+      "params": {
+        "crf": {"type": "integer", "min": 14, "max": 40, "default": 23},
+        "preset": {"type": "enum", "choices": ["ultrafast", "veryfast", "fast", "medium", "slow"], "default": "veryfast"},
+        "height": {"type": "integer", "min": 120, "max": 2160, "default": 720},
+        "audio_kbps": {"type": "integer", "min": 32, "max": 320, "default": 128}
+      },
+      "argv": ["{exe:ffmpeg}", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "{in:input}",
+               "-vf", "scale=-2:{param:height}", "-c:v", "libx264", "-preset", "{param:preset}", "-crf", "{param:crf}",
+               "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "{param:audio_kbps}k", "-movflags", "+faststart",
+               "{out:video.mp4}"],
+      "outputs": {"video.mp4": {"media": "video/mp4"}}
+    },
+    "trim": {
+      "effect": "create",
+      "summary": "Cut a segment (start + duration) into a new MP4, re-encoded for frame accuracy.",
+      "requires": {"encoders": ["libx264", "aac"]},
+      "inputs": {"input": {"media": ["video/*"]}},
+      "params": {
+        "start": {"type": "number", "min": 0, "max": 86400, "default": 0},
+        "duration": {"type": "number", "min": 0.1, "max": 3600, "default": 5}
+      },
+      "argv": ["{exe:ffmpeg}", "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", "{param:start}",
+               "-i", "{in:input}", "-t", "{param:duration}", "-c:v", "libx264", "-preset", "veryfast",
+               "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "{out:clip.mp4}"],
+      "outputs": {"clip.mp4": {"media": "video/mp4"}}
+    },
+    "extract_audio": {
+      "effect": "create",
+      "summary": "Audio track as 16-bit PCM WAV at a chosen sample rate and channel count.",
+      "inputs": {"input": {"media": ["video/*", "audio/*"]}},
+      "params": {
+        "sample_rate": {"type": "enum", "choices": ["16000", "22050", "44100", "48000"], "default": "48000"},
+        "channels": {"type": "integer", "min": 1, "max": 2, "default": 2}
+      },
+      "argv": ["{exe:ffmpeg}", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "{in:input}", "-vn",
+               "-acodec", "pcm_s16le", "-ar", "{param:sample_rate}", "-ac", "{param:channels}", "{out:audio.wav}"],
+      "outputs": {"audio.wav": {"media": "audio/wav"}}
+    },
+    "gif": {
+      "effect": "create",
+      "summary": "Animated GIF preview with an optimized palette.",
+      "inputs": {"input": {"media": ["video/*"]}},
+      "params": {
+        "fps": {"type": "integer", "min": 1, "max": 30, "default": 10},
+        "width": {"type": "integer", "min": 32, "max": 1280, "default": 480},
+        "duration": {"type": "number", "min": 0.5, "max": 30, "default": 3}
+      },
+      "argv": ["{exe:ffmpeg}", "-nostdin", "-hide_banner", "-loglevel", "error", "-t", "{param:duration}",
+               "-i", "{in:input}", "-vf",
+               "fps={param:fps},scale={param:width}:-1:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse",
+               "{out:preview.gif}"],
+      "outputs": {"preview.gif": {"media": "image/gif"}}
+    }
+  }
+}

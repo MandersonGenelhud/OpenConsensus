@@ -1,0 +1,20 @@
+{
+  "schema": "oc.tools.adapter/1", "id": "comfyui", "title": "ComfyUI (local HTTP API)", "kind": "api",
+  "status": "prepared", "version": "0.9.0",
+  "summary": "Queue and inspect workflows on a ComfyUI server on the same workstation (loopback only). Submitting a workflow uses GPU time: always approved by a human.",
+  "license": {"manifest": "MIT (OpenConsensus)", "backend": "ComfyUI is GPL-3.0. Models have their own licenses. Not bundled."},
+  "attribution": [{"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0", "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43", "note": "Endpoints (/system_stats, /queue, /prompt, /history) as used by comfyui/agent-harness utils/comfyui_backend.py. Its unchecked filename download path was not reused. No code copied."},
+                  {"project": "ComfyUI", "url": "https://github.com/comfyanonymous/ComfyUI", "license": "GPL-3.0"}],
+  "api": {"base_url": "http://127.0.0.1:8188", "credential": null},
+  "operations": {
+    "system_stats": {"effect": "read", "summary": "Server, device and VRAM information.",
+                     "request": {"method": "GET", "path": "/system_stats"}},
+    "queue": {"effect": "read", "summary": "Running and pending prompts.", "request": {"method": "GET", "path": "/queue"}},
+    "history": {"effect": "read", "summary": "Result of one prompt id.",
+                "params": {"prompt_id": {"type": "text", "max_bytes": 36, "pattern": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"}},
+                "request": {"method": "GET", "path": "/history/{prompt_id}", "fields": {"prompt_id": ["path", "prompt_id"]}}},
+    "submit_workflow": {"effect": "cost", "summary": "Queue an API-format workflow JSON artifact.",
+                        "inputs": {"workflow": {"media": ["application/json"]}},
+                        "request": {"method": "POST", "path": "/prompt", "body_from_inputs": {"workflow": "prompt"}}}
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "schema": "oc.tools.adapter/1", "id": "gimp", "title": "GIMP (batch Script-Fu, fixed scripts)", "kind": "cli",
+  "status": "prepared", "version": "0.9.0",
+  "summary": "Image operations through GIMP batch mode. Scripts are fixed in this manifest; only integers are substituted.",
+  "license": {"manifest": "MIT (OpenConsensus)", "backend": "GIMP is GPL-3.0-or-later. Not bundled."},
+  "attribution": [{"project": "CLI-Anything (HKUDS)", "url": "https://github.com/HKUDS/CLI-Anything", "license": "Apache-2.0", "commit": "34f519533bc175d2fe287ab8316b0dd99bb9cc43", "note": "Batch invocation (gimp -i -b ... -b '(gimp-quit 0)') follows gimp/agent-harness utils/gimp_backend.py. Its string-escaped Script-Fu was not reused: here no text reaches the script."},
+                  {"project": "GIMP", "url": "https://www.gimp.org/", "license": "GPL-3.0-or-later"}],
+  "backend": {"executables": {"gimp": "gimp-console-2.10"}},
+  "limits": {"timeout_s": 180, "cpu_s": 180, "memory_mb": 3072, "max_inputs": 1},
+  "discovery": {"version": ["{exe:gimp}", "--version"]},
+  "operations": {
+    "scale_png": {
+      "effect": "create", "summary": "Scale a PNG to width x height (cubic) and save as PNG.",
+      "inputs": {"image": {"media": ["image/png"]}},
+      "params": {"width": {"type": "integer", "min": 1, "max": 16384}, "height": {"type": "integer", "min": 1, "max": 16384}},
+      "argv": ["{exe:gimp}", "-i", "-d", "-f", "-b",
+               "(let* ((img (car (gimp-file-load RUN-NONINTERACTIVE \"{in:image}\" \"{in:image}\"))) (d (car (gimp-image-flatten img)))) (gimp-image-scale img {param:width} {param:height}) (file-png-save RUN-NONINTERACTIVE img (car (gimp-image-get-active-drawable img)) \"{out:image.png}\" \"{out:image.png}\" 0 9 0 0 0 0 0))",
+               "-b", "(gimp-quit 0)"],
+      "outputs": {"image.png": {"media": "image/png"}}
+    }
+  }
+}
