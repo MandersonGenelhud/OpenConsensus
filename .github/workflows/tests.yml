@@ -126,5 +126,6 @@ jobs:
         run: |
           sudo "$RUNNER_TEMP/oc-venv/bin/python" -m unittest discover -s tests -p 'test_universal_*.py' -v 2>&1 | tee "$RUNNER_TEMP/universal.log"
           if grep -E "^(FAIL|ERROR):" "$RUNNER_TEMP/universal.log"; then exit 1; fi
-          grep -E "test_ffmpeg_pipeline_real_outputs \(test_universal_real.LocalSandboxReal.*\) ... ok" "$RUNNER_TEMP/universal.log"
-          grep -E "test_claude_runs_ffmpeg_and_shares_with_bob .* ... ok" "$RUNNER_TEMP/universal.log"
+          grep -E "^OK" "$RUNNER_TEMP/universal.log"
+          # The real-backend tests must have run, not been skipped.
+          if grep -E "(LocalSandboxReal|ToolsMcpEndToEnd).*skipped" "$RUNNER_TEMP/universal.log"; then exit 1; fi
