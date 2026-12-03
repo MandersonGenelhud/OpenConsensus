@@ -5,8 +5,8 @@ set -u
 export LC_ALL=C
 blocked=0
 check() {
-    local name="$1"; shift
-    if "$@" >/dev/null 2>&1; then
+    local name="$1" status="$2"
+    if [[ "$status" -eq 0 ]]; then
         printf '%s: pass\n' "$name"
     else
         printf '%s: not_verified\n' "$name"
@@ -34,12 +34,18 @@ private_state() {
 }
 printf 'read_only: true\n'
 printf 'checked_utc: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-check non_root test "$(id -u)" -ne 0
-check rootless_podman_cgroups_v2 rootless_v2
-check broker_running_networkless_no_ports private_container
-check socket_present test -S "$vault/channel/broker.sock"
-check private_state_permissions private_state
-check state_mount_restricted mount_check
+test "$(id -u)" -ne 0
+check non_root "$?"
+rootless_v2 >/dev/null 2>&1
+check rootless_podman_cgroups_v2 "$?"
+private_container >/dev/null 2>&1
+check broker_running_networkless_no_ports "$?"
+test -S "$vault/channel/broker.sock"
+check socket_present "$?"
+private_state >/dev/null 2>&1
+check private_state_permissions "$?"
+mount_check >/dev/null 2>&1
+check state_mount_restricted "$?"
 printf 'worker_clients_restart_backup_and_full_isolation: not_checked\n'
 printf 'deployment_authorized: false\n'
 exit "$blocked"
