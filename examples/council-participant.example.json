@@ -1,0 +1,6 @@
+{
+  "agent": "claude-code",
+  "coordinator": "coordinator",
+  "token_file": "/REPLACE/private/claude-code.token",
+  "socket_path": "/REPLACE/private/broker.sock"
+}

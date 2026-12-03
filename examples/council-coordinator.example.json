@@ -1,0 +1,12 @@
+{
+  "agent": "coordinator",
+  "token_file": "/REPLACE/private/coordinator.token",
+  "socket_path": "/REPLACE/private/broker.sock",
+  "state_db": "/REPLACE/private/council.sqlite3",
+  "participants": ["claude-code", "codex", "gpt", "gemini", "amazon-ergo"],
+  "phase_timeout": 900,
+  "max_rounds": 2,
+  "max_chars": 500000,
+  "max_tokens": 20000,
+  "max_usd": 0
+}
