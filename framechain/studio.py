@@ -86,6 +86,12 @@ class Refused(Exception):
     """The orchestrator refused an operation (permission, state or validation)."""
 
 
+TOKEN_TTL_DAYS = 90  # tokens expire: a leaked token stops working by itself
+# Token protection (added to existing databases on open): status active|revoked|compromised,
+# bound_uid = the only account allowed to use the token (set at registration or on first use).
+AGENT_SECURITY_COLUMNS = (("status", "TEXT DEFAULT 'active'"), ("status_reason", "TEXT"),
+                          ("expires", "REAL"), ("bound_uid", "INTEGER"), ("last_uid", "INTEGER"),
+                          ("last_pid", "INTEGER"), ("uses", "INTEGER DEFAULT 0"))
 MAX_REPORTED_COST = 50.0       # USD per single call: anything above is a bug or a forgery
 MAX_PROJECT_BYTES = 4 << 30    # artifact quota per project (agents cannot fill the disk)
 
@@ -121,6 +127,10 @@ class Studio:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(agents)")}
+        for col, decl in AGENT_SECURITY_COLUMNS:
+            if col not in have:
+                self.db.execute("ALTER TABLE agents ADD COLUMN %s %s" % (col, decl))
         os.chmod(self.home / "studio.db", 0o600)
 
     # ------------------------------------------------------------------ utils
@@ -153,32 +163,97 @@ class Studio:
         return [self.task(r["id"]) for r in self.db.execute(sql + " ORDER BY created, rowid", args)]
 
     # --------------------------------------------------------------- agents
-    def register_agent(self, agent_id, kind, provider, capabilities, notes=""):
-        """Returns a fresh token (shown once). kind: ai | executor | human."""
+    def register_agent(self, agent_id, kind, provider, capabilities, notes="", bind_uid=None,
+                       ttl_days=TOKEN_TTL_DAYS):
+        """Returns a fresh token (shown once). kind: ai | executor | human.
+
+        Registering an agent again issues a new token: the old one stops working at once
+        (this is also how a token is rotated after a suspected leak)."""
         if kind not in ("ai", "executor", "human"):
             raise Refused("agent kind must be ai, executor or human")
+        if not 0 < float(ttl_days) <= 366:
+            raise Refused("token lifetime must be between 1 and 366 days")
         token = secrets.token_urlsafe(32)
         digest = hashlib.sha256(token.encode()).hexdigest()
+        expires = self.clock() + float(ttl_days) * 86400
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO agents (id, kind, provider, capabilities, token_sha256, notes) "
-                            "VALUES (?,?,?,?,?,?)", (agent_id, kind, provider, _j(sorted(capabilities)), digest,
-                                                     notes))
+            self.db.execute("INSERT OR REPLACE INTO agents (id, kind, provider, capabilities, token_sha256, notes, "
+                            "status, expires, bound_uid, uses) VALUES (?,?,?,?,?,?,'active',?,?,0)",
+                            (agent_id, kind, provider, _j(sorted(capabilities)), digest, notes, expires,
+                             None if bind_uid is None else int(bind_uid)))
             self.event(None, None, "operator", "agent.registered", {"agent": agent_id, "kind": kind,
-                                                                    "capabilities": sorted(capabilities)})
+                                                                    "capabilities": sorted(capabilities),
+                                                                    "bound_uid": bind_uid, "ttl_days": ttl_days})
         return token
 
     def authenticate(self, token):
+        return self.admit(token, None)[0]
+
+    def admit(self, token, peer):
+        """(agent, None) or (None, reason). peer = (pid, uid, gid) from the kernel (SO_PEERCRED).
+
+        reason "unknown" means a guess (counted by the brute-force guard); "revoked", "expired",
+        "compromised" and "foreign_account" are known tokens that are refused."""
         if not isinstance(token, str) or not 24 <= len(token) <= 512:
-            return None
+            return None, "unknown"
         digest = hashlib.sha256(token.encode()).hexdigest()
-        row = self.db.execute("SELECT * FROM agents WHERE token_sha256=?", (digest,)).fetchone()
-        if row is None:
-            return None
-        now = self.clock()
-        self.db.execute("UPDATE agents SET last_contact=?, first_contact=COALESCE(first_contact, ?) WHERE id=?",
-                        (now, now, row["id"]))
+        with self.lock:
+            row = self.db.execute("SELECT * FROM agents WHERE token_sha256=?", (digest,)).fetchone()
+            if row is None:
+                return None, "unknown"
+            now = self.clock()
+            if row["status"] in ("revoked", "compromised"):
+                return None, row["status"]
+            if row["expires"] is not None and now > row["expires"]:
+                return None, "expired"
+            if peer is not None:
+                pid, uid = int(peer[0]), int(peer[1])
+                if row["bound_uid"] is None:  # trust on first use: this account now owns the token
+                    self.db.execute("UPDATE agents SET bound_uid=? WHERE id=?", (uid, row["id"]))
+                    self.event(None, None, "guard", "security.token_bound", {"agent": row["id"], "uid": uid})
+                elif row["bound_uid"] != uid:
+                    reason = "used from account %d (pid %d); owner is account %d" % (uid, pid, row["bound_uid"])
+                    self.db.execute("UPDATE agents SET status='compromised', status_reason=? WHERE id=?",
+                                    (reason, row["id"]))
+                    self.event(None, None, "guard", "security.token_misuse", {"agent": row["id"], "uid": uid,
+                                                                              "pid": pid,
+                                                                              "owner_uid": row["bound_uid"]})
+                    return None, "foreign_account"
+                self.db.execute("UPDATE agents SET last_uid=?, last_pid=? WHERE id=?", (uid, pid, row["id"]))
+            self.db.execute("UPDATE agents SET last_contact=?, first_contact=COALESCE(first_contact, ?), "
+                            "uses=COALESCE(uses, 0)+1 WHERE id=?", (now, now, row["id"]))
         return {"id": row["id"], "kind": row["kind"], "provider": row["provider"],
-                "capabilities": _u(row["capabilities"], [])}
+                "capabilities": _u(row["capabilities"], [])}, None
+
+    def revoke_agent(self, agent_id, reason):
+        with self.lock:
+            if not self.db.execute("UPDATE agents SET status='revoked', status_reason=? WHERE id=?",
+                                   (reason, agent_id)).rowcount:
+                raise Refused("unknown agent")
+            self.db.execute("UPDATE tasks SET status='ready', lease_agent=NULL, lease_until=NULL "
+                            "WHERE status='leased' AND lease_agent=?", (agent_id,))
+            self.event(None, None, "operator", "security.agent_revoked", {"agent": agent_id, "reason": reason})
+
+    def revoke_all(self, reason):
+        """Emergency stop: every token stops working; register agents again to resume."""
+        with self.lock:
+            ids = [r["id"] for r in self.db.execute("SELECT id FROM agents WHERE status='active'")]
+            for agent_id in ids:
+                self.revoke_agent(agent_id, reason)
+            return ids
+
+    def security_report(self, limit=50):
+        now = self.clock()
+        agents = []
+        for a in self.agents():
+            agents.append({k: a.get(k) for k in ("id", "kind", "provider", "status", "status_reason", "bound_uid",
+                                                 "last_uid", "last_pid", "uses", "last_contact")} |
+                          {"expires_in_days": None if a.get("expires") is None else
+                           round((a["expires"] - now) / 86400, 1)})
+        events = [dict(r, detail=_u(r["detail"], {})) for r in self.db.execute(
+            "SELECT ts, actor, type, detail FROM events WHERE type LIKE 'security.%' ORDER BY rowid DESC LIMIT ?",
+            (limit,))]
+        return {"agents": agents, "events": events}
 
     def agents(self):
         out = []

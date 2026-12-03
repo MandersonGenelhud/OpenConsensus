@@ -421,9 +421,91 @@ class ServiceTests(unittest.TestCase):
             for h in hung:
                 h.close()
             time.sleep(0.5)
-            self.assertEqual(call("/whoami", {})[0], 200)
+            # the stalled requests carried no token and came from this same account: it is now blocked
+            status, body = call("/whoami", {})
+            self.assertEqual(status, 429)
+            self.assertGreater(body["retry_after_s"], 0)
             server.shutdown()
             server.server_close()
+        finally:
+            st.close()
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class GuardTests(unittest.TestCase):
+    """Brute force and stolen tokens (oc_guard, shared by the broker and the studio)."""
+
+    def test_thousand_guesses_block_the_source_and_start_a_lockdown(self):
+        import oc_guard
+        clock, alerts = Clock(), []
+        g = oc_guard.AuthGuard(clock=clock, alert=lambda kind, **d: alerts.append(kind))
+        g.success("uid:1000")  # a legitimate agent that worked before the attack
+        refused = 0
+        for i in range(1000):  # 1000 attempts from 50 different accounts (20 each)
+            src = "uid:%d" % (2000 + i % 50)
+            if g.check(src):
+                refused += 1
+                continue
+            g.failure(src)
+        self.assertEqual(refused, 500)  # after its 10th failure each account is refused, even if it guessed right
+        self.assertIn("source_blocked", alerts)
+        for i in range(2000):  # keep hammering until the global threshold is crossed
+            src = "uid:%d" % (5000 + i)
+            if not g.check(src):
+                g.failure(src)
+        self.assertIn("lockdown", alerts)
+        self.assertGreater(g.check("uid:9999"), 0)    # strangers wait during the lockdown
+        self.assertEqual(g.check("uid:1000"), 0)      # known agents keep working
+        st = g.status()
+        self.assertGreater(st["lockdown_s"], 0)
+        self.assertGreater(st["blocks"], 0)
+
+    def test_blocks_double_and_a_correct_token_does_not_help_while_blocked(self):
+        import oc_guard
+        clock = Clock()
+        g = oc_guard.AuthGuard(per_source=10, base_block=60, clock=clock)
+        for _ in range(10):
+            g.failure("uid:7")
+        first = g.check("uid:7")
+        self.assertTrue(55 <= first <= 60)
+        clock.t += 61
+        self.assertEqual(g.check("uid:7"), 0)
+        for _ in range(10):
+            g.failure("uid:7")
+        self.assertTrue(115 <= g.check("uid:7") <= 120)  # second block: twice as long
+
+    def test_copied_token_is_refused_and_burned(self):
+        d = tempfile.mkdtemp()
+        st = Studio(os.path.join(d, "home"), clock=Clock())
+        try:
+            token = st.register_agent("gpt", "ai", "test", ["art_direction"])
+            self.assertIsNotNone(st.admit(token, (10, 1000, 1000))[0])   # first use: account 1000 owns it
+            self.assertIsNotNone(st.admit(token, (11, 1000, 1000))[0])   # same account, other process: ok
+            self.assertEqual(st.admit(token, (99, 1001, 1001)), (None, "foreign_account"))  # copied token
+            self.assertEqual(st.admit(token, (12, 1000, 1000)), (None, "compromised"))      # burned for all
+            report = st.security_report()
+            self.assertEqual(report["agents"][0]["status"], "compromised")
+            self.assertIn("security.token_misuse", [e["type"] for e in report["events"]])
+            fresh = st.register_agent("gpt", "ai", "test", ["art_direction"], bind_uid=1000)  # rotation
+            self.assertIsNone(st.admit(token, (12, 1000, 1000))[0])      # old token stays dead
+            self.assertIsNotNone(st.admit(fresh, (12, 1000, 1000))[0])
+        finally:
+            st.close()
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_expiry_revocation_and_emergency_stop(self):
+        d = tempfile.mkdtemp()
+        clock = Clock()
+        st = Studio(os.path.join(d, "home"), clock=clock)
+        try:
+            a = st.register_agent("a", "ai", "test", ["art_direction"], ttl_days=1)
+            b = st.register_agent("b", "ai", "test", ["art_direction"])
+            clock.t += 2 * 86400
+            self.assertEqual(st.admit(a, None), (None, "expired"))
+            self.assertIsNotNone(st.authenticate(b))
+            self.assertEqual(st.revoke_all("drill"), ["a", "b"])
+            self.assertEqual(st.admit(b, None), (None, "revoked"))
+            self.assertEqual(st.admit("x" * 43, None), (None, "unknown"))
         finally:
             st.close()
             shutil.rmtree(d, ignore_errors=True)

@@ -66,7 +66,16 @@ def main(argv=None):
     c.add_argument("kind", choices=("ai", "executor", "human"))
     c.add_argument("provider")
     c.add_argument("capabilities", nargs="+")
+    c.add_argument("--bind-uid", type=int, help="only this system account may use the token "
+                   "(default: the first account that uses it)")
+    c.add_argument("--ttl-days", type=float, default=90, help="token lifetime (default 90 days)")
     sub.add_parser("agents")
+    sub.add_parser("security", help="token use, blocked attempts and security alerts")
+    c = sub.add_parser("revoke-agent", help="the agent's token stops working at once")
+    c.add_argument("agent")
+    c.add_argument("reason")
+    c = sub.add_parser("revoke-all", help="EMERGENCY: every agent token stops working")
+    c.add_argument("reason")
     sub.add_parser("engines")
     c = sub.add_parser("animatic", help="render a labelled preview from the script with the real FFmpeg")
     c.add_argument("project")
@@ -146,9 +155,17 @@ def _run(st, a):
             r for k in KINDS.values() for r in k["reviews"]) | {"visual_review", "render", "render_ffmpeg"}]
         if bad:
             raise Refused("unknown capabilities: " + ", ".join(bad))
-        print(st.register_agent(a.agent, a.kind, a.provider, a.capabilities))
+        print(st.register_agent(a.agent, a.kind, a.provider, a.capabilities, bind_uid=a.bind_uid,
+                                ttl_days=a.ttl_days))
     elif a.cmd == "agents":
         _print(st.agents())
+    elif a.cmd == "security":
+        _print(st.security_report())
+    elif a.cmd == "revoke-agent":
+        st.revoke_agent(a.agent, a.reason)
+        print("revoked")
+    elif a.cmd == "revoke-all":
+        _print({"revoked": st.revoke_all(a.reason)})
     elif a.cmd == "engines":
         _print(motion.ENGINES)
     elif a.cmd == "animatic":

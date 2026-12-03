@@ -21,6 +21,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from openconsensus import RoomStore, ident, budget_inbox, inbox_budget, parse_resume
 
+import oc_guard
+
 # One size limit, in bytes: the UTF-8 encoded message body.
 MAX_BODY_BYTES = 100_000
 # JSON may escape one body byte into at most 6 bytes ("\u0001"; the legacy
@@ -53,6 +55,9 @@ DEFAULTS = {
 
 class Denied(Exception):
     pass
+
+class UnknownToken(Denied):
+    """Malformed or unregistered token: counts as guessing (revoked tokens do not)."""
 
 class TooLarge(ValueError):
     pass
@@ -621,12 +626,14 @@ class ScopedAPI:
         self.board_limiter=RateLimiter(30,60)     # /board/put
         self.waiters=Waiters(max_waiters)
         self.board_writers=frozenset(board_writers)
+        self.guard=oc_guard.AuthGuard()    # password guessing: per-account blocks + global lockdown
+        self.pins=oc_guard.TokenPins()     # copied tokens: first account that uses a token owns it
     def authenticate(self,auth):
         if not isinstance(auth,str) or not auth.startswith("Bearer "):
-            raise Denied()
+            raise UnknownToken()
         token=auth[7:]
         if len(token)!=64 or any(x not in "0123456789abcdef" for x in token):
-            raise Denied()
+            raise UnknownToken()
         digest=hashlib.sha256(token.encode()).hexdigest()
         tokens,revoked=parse_registry(json.loads(self.registry.read_text()))
         for h,i in tokens.items():
@@ -636,7 +643,23 @@ class ScopedAPI:
                 if (room,agent) in revoked or type(epoch) is not int or epoch<0:
                     raise Denied()
                 return Identity(room,agent,epoch,revoked)
-        raise Denied()
+        raise UnknownToken()
+    def admit(self,auth,peer):
+        """authenticate() behind the brute-force guard and the token pin (peer = SO_PEERCRED)."""
+        source=oc_guard.source_of(peer)
+        wait=self.guard.check(source)
+        if wait:
+            raise RateLimited(wait)
+        try:
+            who=self.authenticate(auth)
+        except UnknownToken:
+            self.guard.failure(source)
+            raise
+        digest=hashlib.sha256(auth[7:].encode()).hexdigest()  # rotation = new token = new pin
+        if not self.pins.check(digest,peer,"%s/%s"%(who.room,who.agent)):
+            raise Denied()
+        self.guard.success(source)
+        return who
     def identity(self,auth):
         return tuple(self.authenticate(auth)[:2])
     def call(self,route,auth,data,who=None,deadline=None):
@@ -807,7 +830,7 @@ def handler(api,deadline=DEFAULTS["request_deadline"],audit=NO_AUDIT):
             rec={"route":self.path if self.path in ROUTES else "other"}
             try:
                 auth=self.headers.get("Authorization","")
-                who=api.authenticate(auth)
+                who=api.admit(auth,oc_guard.peer_credentials(self.connection))
                 rec.update(room=who.room,agent=who.agent)
                 size=int(self.headers.get("Content-Length","0"))
                 if self.headers.get("Transfer-Encoding") or size<=0:
@@ -1008,6 +1031,13 @@ def serve(socket_path,db_path,key_path,registry_path,cfg,audit_path=None):
     store=EncryptedStore(db_path,Path(key_path).read_bytes(),cfg["max_db_bytes"],cfg["max_room_messages"])
     api=ScopedAPI(store,registry_path,cfg["send_rate"],cfg["send_window"],
                   cfg.get("max_waiters",DEFAULTS["max_waiters"]),cfg.get("board_writers",frozenset()))
+    def alert(kind,**detail):
+        label=detail.pop("label",None)  # "room/agent" of a pin (identifiers, never the token or its hash)
+        if label:
+            detail["room"],detail["agent"]=label.split("/",1)
+        audit.record("security",alert=kind,**detail)
+    api.guard.alert=alert
+    api.pins=oc_guard.TokenPins(Path(db_path).with_name("token-pins.json"),alert)
     retention=None
     if cfg["retention_days"]:
         retention=Retention(store,cfg["retention_days"],cfg["retention_interval"],

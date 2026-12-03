@@ -233,6 +233,41 @@ class SecureHTTPTests(BrokerFixture):
         self.revoke("alice")
         self.assertEqual(self.post("/agents", "alice", {"room": "one"})[0], 403)
 
+    def test_guessing_blocks_the_account_even_for_a_correct_token(self):
+        codes = {}
+        for _ in range(1000):  # 1000 guessed tokens from this account
+            status, _, _ = self.post("/agents", "Bearer " + secrets.token_hex(32), {"room": "one"})
+            codes[status] = codes.get(status, 0) + 1
+        self.assertEqual(codes[403], 10)    # 10 wrong answers, then the account is blocked
+        self.assertEqual(codes[429], 990)
+        status, _, headers = self.post("/agents", "alice", {"room": "one"})
+        self.assertEqual(status, 429)       # a correct token does not help while blocked
+        self.assertGreaterEqual(self.api.guard.status()["blocks"], 1)
+
+    def test_revoked_token_retrying_does_not_lock_out_the_account(self):
+        alice = hashlib.sha256(self.tokens["alice"].encode()).hexdigest()
+        self.reg.write_text(json.dumps({"version": 2, "tokens": self.records, "revoked": {
+            "one/alice": {"room": "one", "agent": "alice", "revoked_at": 1}}}))
+        for _ in range(30):  # a forgotten worker polling with its revoked token
+            self.assertEqual(self.post("/agents", "alice", {"room": "one"})[0], 403)
+        self.assertIn(alice, self.records)
+        self.assertEqual(self.post("/agents", "bob", {"room": "one"})[0], 200)
+
+    def test_copied_token_from_another_account_is_burned(self):
+        auth = "Bearer " + self.tokens["bob"]
+        owner = os.getuid()  # bob registered through the real socket in setUp: this account owns it
+        self.assertEqual(self.api.admit(auth, (1, owner, owner)).agent, "bob")
+        from secure_broker import Denied
+        with self.assertRaises(Denied):
+            self.api.admit(auth, (2, owner + 1, owner + 1))   # same token, other account: refused
+        with self.assertRaises(Denied):
+            self.api.admit(auth, (3, owner, owner))           # and burned for the owner too
+        self.assertEqual(self.post("/agents", "bob", {"room": "one"})[0], 403)
+        digest = hashlib.sha256(self.tokens["bob"].encode()).hexdigest()
+        self.assertTrue(self.api.pins.report()[digest]["compromised"])
+        self.issue("one", "bob")  # operator rotates the token (same epoch): the new token works
+        self.assertEqual(self.post("/agents", "bob", {"room": "one"})[0], 200)
+
     def test_persistence_with_same_key(self):
         self.send("alice", "bob", "survives restart")
         self.stop()
@@ -309,7 +344,7 @@ class AuditLogTests(BrokerFixture):
         self.assertIsInstance(send["ms"], float)
         inbox = [r for r in recs if r["route"] == "/inbox"][0]
         self.assertEqual((inbox["agent"], inbox["count"]), ("bob", 1))
-        denied = [r for r in recs if r.get("error") == "Denied" and "agent" not in r]
+        denied = [r for r in recs if r.get("error") == "UnknownToken" and "agent" not in r]
         self.assertEqual(denied[0]["status"], 403, "failed auth is recorded without identity")
         cross = [r for r in recs if r["route"] == "/agents" and r.get("agent") == "alice" and r["status"] == 403]
         self.assertEqual(cross[0]["room"], "one", "room comes from the token, not from request data")

@@ -13,6 +13,7 @@ import tempfile
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
+import oc_guard
 from universal_tools.service import UnixServer
 
 from .studio import Refused
@@ -24,7 +25,17 @@ ROUTES = ("/whoami", "/claim", "/heartbeat", "/context", "/artifact/put", "/arti
           "/review", "/reviews/pending", "/council", "/council/pending")
 
 
-def make_handler(studio):
+def make_guard(studio):
+    """Brute-force guard whose alerts land in the studio's security events."""
+    def alert(kind, **detail):
+        with studio.lock:
+            studio.event(None, None, "guard", "security." + kind, detail)
+    return oc_guard.AuthGuard(alert=alert)
+
+
+def make_handler(studio, guard=None):
+    guard = guard or make_guard(studio)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "oc-framechain"
         timeout = HEADER_TIMEOUT_S  # applied by StreamRequestHandler.setup(), before headers are read
@@ -43,10 +54,19 @@ def make_handler(studio):
 
         def do_POST(self):
             self.connection.settimeout(60)
+            peer = oc_guard.peer_credentials(self.connection)
+            source = oc_guard.source_of(peer)
+            wait = guard.check(source)
+            if wait:  # this account is blocked (guessing) or the studio is in lockdown
+                self.close_connection = True
+                return self.reply(429, {"error": "too many failed attempts", "retry_after_s": wait})
             auth = self.headers.get("Authorization", "")
-            agent = studio.authenticate(auth[7:]) if auth.startswith("Bearer ") else None
+            agent, reason = studio.admit(auth[7:], peer) if auth.startswith("Bearer ") else (None, "unknown")
             if agent is None:
+                if reason == "unknown":
+                    guard.failure(source)
                 return self.reply(401, {"error": "unauthorized"})
+            guard.success(source)
             if self.path not in ROUTES or self.headers.get("Transfer-Encoding"):
                 return self.reply(404, {"error": "unknown route"})
             try:
@@ -144,7 +164,7 @@ def _bounded(server_cls):
     return Bounded
 
 
-def serve(studio, socket_path, mode=0o660):
+def serve(studio, socket_path, mode=0o660, guard=None):
     if UnixServer is None:
         raise RuntimeError("needs Unix domain sockets")
     path = Path(socket_path)
@@ -154,7 +174,7 @@ def serve(studio, socket_path, mode=0o660):
         path.unlink()
     old = os.umask(0o117)
     try:
-        server = _bounded(UnixServer)(str(path), make_handler(studio))
+        server = _bounded(UnixServer)(str(path), make_handler(studio, guard))
     finally:
         os.umask(old)
     os.chmod(path, mode)

@@ -130,6 +130,8 @@ council votes by non-members (403), oversized bodies (413), chunked bodies (refu
 `0660`, home `0700`. Not covered: a test against the deployed VPS (not installed yet), a
 fuzzing campaign of FFmpeg parsers, and an external audit.
 
+Guessing and stolen tokens: see [GUARD.md](GUARD.md).
+
 ## Using it (operator)
 
 ```bash
