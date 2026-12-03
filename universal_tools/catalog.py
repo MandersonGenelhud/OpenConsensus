@@ -25,9 +25,10 @@ class Tool:
     fields: tuple
 
 
-# Deliberately closed, synthetic catalog. Future manifests require operator
+# Deliberately closed catalog. Future manifests require operator
 # review, immutable version/digest, and real backend tests before activation.
 CATALOG = MappingProxyType({
+    "ffmpeg.audio.tone": Tool("write", (("frequency", Field("enum", ("440", "880"))),)),
     "demo.text.stats": Tool("read", (("text", Field("text", maximum=4096)),)),
     "demo.text.transform": Tool("write", (
         ("artifact", Field("artifact")),
