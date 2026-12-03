@@ -220,9 +220,32 @@ class Studio:
                 raise Refused("unknown scene")
             if self.db.execute("SELECT 1 FROM tasks WHERE scene_id=?", (scene_id,)).fetchone():
                 raise Refused("scene already planned; change it before planning")
-            self.db.execute("UPDATE scenes SET source=? WHERE id=?", (source, scene_id))
+            from .roteiro import SOURCE_RULES
+            data = _u(row["data"], {})
+            data["source"], data["source_rule"] = source, SOURCE_RULES[source]
+            data.setdefault("decisions", []).append("human decision: picture source changed from %s to %s"
+                                                    % (row["source"], source))
+            self.db.execute("UPDATE scenes SET source=?, data=? WHERE id=?", (source, _j(data), scene_id))
             self.event(row["project_id"], None, actor, "scene.source", {"scene": scene_id, "from": row["source"],
                                                                         "to": source})
+
+    def note_scene(self, scene_id, note, actor="operator"):
+        """Records a human decision on a scene and refreshes the scene copy in its open tasks."""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM scenes WHERE id=?", (scene_id,)).fetchone()
+            if row is None:
+                raise Refused("unknown scene")
+            data = _u(row["data"], {})
+            if note:
+                data.setdefault("decisions", []).append("human decision: " + note)
+            self.db.execute("UPDATE scenes SET data=? WHERE id=?", (_j(data), scene_id))
+            scene = dict(data, source=row["source"])
+            for t in self.db.execute("SELECT * FROM tasks WHERE scene_id=? AND status NOT IN ('approved','dead')",
+                                     (scene_id,)).fetchall():
+                payload = _u(t["payload"], {})
+                payload["scene"] = scene
+                self.db.execute("UPDATE tasks SET payload=? WHERE id=?", (_j(payload), t["id"]))
+            self.event(row["project_id"], None, actor, "scene.note", {"scene": scene_id, "note": note[:300]})
 
     def set_budget(self, pid, usd, actor="operator"):
         if usd < 0:
@@ -510,7 +533,7 @@ class Studio:
             row = self._task(tid)
             if row["kind"] != "council_review" or row["status"] != "ready":
                 raise Refused("no final video waiting for a decision")
-            notes = self.reviews(tid)
+            notes = [r for r in self.reviews(tid) if r["version"] == row["version"]]
             if verdict == "approve" and not notes:
                 raise Refused("the council has not evaluated this video yet")
             self.event(row["project_id"], tid, actor, "final." + verdict, {"note": note[:500],
@@ -567,8 +590,23 @@ class Studio:
     def _invalidate(self, tid):
         for dep in self.db.execute("SELECT * FROM tasks WHERE depends_on LIKE ?", ('%"' + tid + '"%',)).fetchall():
             if dep["status"] in ("ready", "leased", "review", "approved"):
-                self._set(dep["id"], "blocked", lease_agent=None, lease_until=None)
+                # a new version, so earlier reviews and council notes no longer count for it
+                bump = dep["status"] in ("review", "approved") or dep["kind"] == "council_review"
+                self._set(dep["id"], "blocked", lease_agent=None, lease_until=None,
+                          version=dep["version"] + (1 if bump else 0))
                 self._invalidate(dep["id"])
+
+    def change_request(self, tid, feedback, actor="operator"):
+        """Human (or council outcome) asks to redo one approved delivery; only its dependants are redone."""
+        with self.lock:
+            row = self._task(tid)
+            if row["status"] != "approved" or row["kind"] == "council_review":
+                raise Refused("only an approved delivery can be sent back")
+            if not feedback:
+                raise Refused("say what must change")
+            self.event(row["project_id"], tid, actor, "change.request", {"feedback": feedback[:500]})
+            self._reopen(row, feedback, actor)
+            self.tick()
 
     # ---------------------------------------------------------- human queue
     def human_queue(self, pid=None):

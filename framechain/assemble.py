@@ -109,9 +109,14 @@ def scene_argv(scene, workspace, image_name=None, project_label="", total=0, pla
         if scene.get("visual"):
             text.add("(" + scene["visual"] + ")", 34, 430, color="0xbbbbbb", width_chars=40)
     if scene.get("screen_text"):
-        text.add(scene["screen_text"].replace(" · ", "\n"), 92, 860, alpha="'min(1,t/0.35)'", width_chars=16)
+        # Over an illustration the art direction keeps the upper quarter free: put the text there.
+        y, box = (330, True) if image_name else (860, False)
+        text.add(scene["screen_text"].replace(" · ", "\n"), 84 if image_name else 92, y, box=box,
+                 alpha="'min(1,t/0.35)'", width_chars=18 if image_name else 16)
     if scene.get("narration"):
-        text.add(scene["narration"], 46, 1500, box=True, width_chars=34)
+        # Over an illustration the key action sits in the middle: subtitles go to the free lower band.
+        text.add(scene["narration"], 44 if image_name else 46, 1570 if image_name else 1500, box=True,
+                 width_chars=36 if image_name else 34)
     if project_label:
         text.add("ANIMATIC · %s · CENA %d/%d" % (project_label, scene["index"], total), 28, 90,
                  color="0xffffff@0.7", width_chars=60)

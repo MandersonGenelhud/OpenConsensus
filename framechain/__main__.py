@@ -30,6 +30,9 @@ def main(argv=None):
     c = sub.add_parser("set-source", help="human decision on where a scene's picture comes from")
     c.add_argument("scene")
     c.add_argument("source")
+    c = sub.add_parser("note-scene", help="record a human decision on a scene (refreshes open tasks)")
+    c.add_argument("scene")
+    c.add_argument("note")
     c = sub.add_parser("budget")
     c.add_argument("project")
     c.add_argument("usd", type=float)
@@ -46,6 +49,9 @@ def main(argv=None):
     c.add_argument("task")
     c = sub.add_parser("release")
     c.add_argument("task")
+    c = sub.add_parser("change-request", help="send one approved delivery back with feedback")
+    c.add_argument("task")
+    c.add_argument("feedback")
     c = sub.add_parser("retry", help="give a dead task new attempts")
     c.add_argument("task")
     c = sub.add_parser("final", help="human decision on the finished video")
@@ -104,6 +110,9 @@ def _run(st, a):
     elif a.cmd == "set-source":
         st.set_scene_source(a.scene, a.source)
         print("ok")
+    elif a.cmd == "note-scene":
+        st.note_scene(a.scene, a.note)
+        print("ok")
     elif a.cmd == "budget":
         st.set_budget(a.project, a.usd)
         print("ok")
@@ -119,6 +128,9 @@ def _run(st, a):
         print("ok")
     elif a.cmd == "release":
         st.release(a.task)
+        print("ok")
+    elif a.cmd == "change-request":
+        st.change_request(a.task, a.feedback)
         print("ok")
     elif a.cmd == "retry":
         st.retry(a.task)
