@@ -32,12 +32,13 @@ from .client import AgentClient, read_token
 PRICES = {
     "gpt-image-2.6-sunburst": {"text_in": 5.0, "image_in": 8.0, "out": 30.0},
     "gpt-6.2-sol": {"in": 2.0, "out": 10.0},
-    # Gemini: ai.google.dev pricing, paid tier. Not re-verified in this session: marked in results.
-    "gemini-2.5-flash": {"in": 0.30, "out": 2.50, "verified": False},
+    # Gemini 2.5 Flash is closed to new users (API reply of 2026-12-03). Price of the replacement
+    # not verified yet: tokens are recorded, USD stays 0 and results carry price_verified=False.
+    "gemini-3.5-flash-lite": {"in": None, "out": None, "verified": False},
 }
 OPENAI = "https://api.openai.com/v1"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
-IMAGE_MODEL, TEXT_MODEL, GEMINI_MODEL = "gpt-image-2.6-sunburst", "gpt-6.2-sol", "gemini-2.5-flash"
+IMAGE_MODEL, TEXT_MODEL, GEMINI_MODEL = "gpt-image-2.6-sunburst", "gpt-6.2-sol", "gemini-3.5-flash-lite"
 IMAGE_SIZE = "1088x1920"  # both edges must be multiples of 16; cropped to 1080x1920 at render
 IMAGE_RULES = ("Vertical 9:16 photograph-like illustration. One single image, no collage, no split panels. "
                "Absolutely no text, letters, numbers, captions, signs, logos or watermarks anywhere in the image. "
@@ -85,7 +86,9 @@ def image_cost(usage):
 
 def text_cost(model, tin, tout):
     p = PRICES[model]
-    return round((tin * p["in"] + tout * p["out"]) / 1e6, 6)
+    if p["in"] is None or p["out"] is None:
+        return 0.0
+    return round(((tin or 0) * p["in"] + (tout or 0) * p["out"]) / 1e6, 6)
 
 
 def _json_from(text):
