@@ -66,16 +66,39 @@ class _Text:
             self.filters.append("drawtext=" + ":".join(parts))
 
 
-def scene_argv(scene, workspace, image_name=None, project_label="", total=0, placeholder=None):
+def _zoom_expr(camera, frames):
+    """Camera move of a still image (compositing, not generative)."""
+    move = (camera or {}).get("move", "push_in")
+    n = max(frames, 1)
+    z0 = float((camera or {}).get("zoom_from", 1.0))
+    z1 = float((camera or {}).get("zoom_to", 1.08 if move in ("push_in", "pull_out") else 1.06))
+    if move == "pull_out":
+        z0, z1 = max(z0, z1), min(z0, z1)
+    z = "%.4f+(%.4f)*on/%d" % (z0, z1 - z0, n) if move != "static" else "1"
+    cx, cy = "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"
+    span = "(iw-iw/zoom)"
+    if move == "pan_left":
+        cx = "%s*(1-on/%d)" % (span, n)
+    elif move == "pan_right":
+        cx = "%s*on/%d" % (span, n)
+    elif move == "tilt_up":
+        cy = "(ih-ih/zoom)*(1-on/%d)" % n
+    elif move == "tilt_down":
+        cy = "(ih-ih/zoom)*on/%d" % n
+    return z, cx, cy
+
+
+def scene_argv(scene, workspace, image_name=None, project_label="", total=0, placeholder=None, camera=None):
     """argv for one scene clip. Returns (argv, output name)."""
     dur = float(scene["duration_s"])
     frames = int(round(dur * FPS))
     text = _Text(workspace)
     if image_name:
         src = ["-loop", "1", "-framerate", str(FPS), "-t", "%.3f" % dur, "-i", image_name]
+        z, cx, cy = _zoom_expr(camera, frames)
         base = ("scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d,"
-                "zoompan=z='1+0.08*on/%d':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=%dx%d:fps=%d"
-                % (W * 2, H * 2, W * 2, H * 2, max(frames, 1), W, H, FPS))
+                "zoompan=z='%s':x='%s':y='%s':d=1:s=%dx%d:fps=%d"
+                % (W * 2, H * 2, W * 2, H * 2, z, cx, cy, W, H, FPS))
     else:
         color = BG["placeholder"] if placeholder else BG["motion_graphics"]
         src = ["-f", "lavfi", "-i", "color=c=%s:s=%dx%d:r=%d:d=%.3f" % (color, W, H, FPS, dur)]
@@ -133,9 +156,30 @@ class Renderer:
         finally:
             shutil.rmtree(logs, ignore_errors=True)
 
-    def render(self, scenes, out_path, images=None, label="", audio=None):
+    def concat(self, clips, out_path, duration_s, audio=None):
+        """Final assembly of already rendered clips (same size/fps/codec)."""
+        ws = Path(tempfile.mkdtemp(prefix="fc-work-"))
+        try:
+            names = []
+            for i, clip in enumerate(clips):
+                name = "c%02d.mp4" % i
+                shutil.copy(clip, ws / name)
+                names.append(name)
+            aname = None
+            if audio:
+                aname = "voice" + Path(audio).suffix
+                shutil.copy(audio, ws / aname)
+            argv, list_lines = concat_argv(names, float(duration_s), aname)
+            (ws / "list.txt").write_text(list_lines, encoding="utf-8")
+            runs = [self._run(argv, ws).as_dict()]
+            shutil.copy(ws / "final.mp4", out_path)
+            return runs
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
+    def render(self, scenes, out_path, images=None, label="", audio=None, motion=None):
         """scenes: parsed scenes; images: {scene_id: image path}. Writes the final MP4 to out_path."""
-        images = images or {}
+        images, motion = images or {}, motion or {}
         ws = Path(tempfile.mkdtemp(prefix="fc-work-"))
         try:
             shutil.copy(self.font, ws / "font.otf")
@@ -149,7 +193,7 @@ class Renderer:
                 placeholder = None
                 if not img and scene["source"] != "motion_graphics":
                     placeholder = scene["source"]
-                argv, out = scene_argv(scene, ws, name, label, len(scenes), placeholder)
+                argv, out = scene_argv(scene, ws, name, label, len(scenes), placeholder, motion.get(scene["id"]))
                 runs.append(self._run(argv, ws).as_dict())
                 clips.append(out)
             total = sum(float(s["duration_s"]) for s in scenes)

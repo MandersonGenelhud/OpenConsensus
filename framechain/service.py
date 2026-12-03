@@ -17,8 +17,9 @@ from universal_tools.service import UnixServer
 
 from .studio import Refused
 
-MAX_REQUEST = 48 << 20
-ROUTES = ("/whoami", "/claim", "/heartbeat", "/context", "/artifact/put", "/complete", "/fail", "/review")
+MAX_REQUEST = 48 << 20  # replies (artifact/get) may be larger: they carry one artifact
+ROUTES = ("/whoami", "/claim", "/heartbeat", "/context", "/artifact/put", "/artifact/get", "/complete", "/fail",
+          "/review", "/reviews/pending", "/council", "/council/pending")
 
 
 def make_handler(studio):
@@ -71,7 +72,20 @@ def make_handler(studio):
                 return agent
             if p == "/claim":
                 return {"task": studio.claim(agent, data.get("kinds"))}
+            if p == "/reviews/pending":
+                return {"reviews": studio.pending_reviews(agent)}
+            if p == "/council/pending":
+                return {"council": studio.pending_council(agent)}
             tid = data.get("task")
+            if p == "/artifact/get":
+                art = studio.may_read(agent, tid, data.get("sha256"))
+                with open(art["path"], "rb") as handle:
+                    return {"sha256": art["sha256"], "media": art["media"], "info": art["info"],
+                            "base64": base64.b64encode(handle.read()).decode()}
+            if p == "/council":
+                studio.council_note(agent, tid, data.get("capability"), data.get("verdict"), data.get("reasons", ""),
+                                    data.get("evidence"), float(data.get("cost_usd") or 0))
+                return {"ok": True}
             if p == "/heartbeat":
                 studio.heartbeat(agent, tid)
                 return {"ok": True}
@@ -95,7 +109,8 @@ def make_handler(studio):
                 studio.fail(agent, tid, data.get("error", ""))
                 return {"ok": True}
             return {"status": studio.review(agent, tid, data.get("capability"), data.get("verdict"),
-                                            data.get("reasons", ""), data.get("evidence"))}
+                                            data.get("reasons", ""), data.get("evidence"),
+                                            float(data.get("cost_usd") or 0))}
 
     return Handler
 

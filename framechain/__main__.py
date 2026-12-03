@@ -46,6 +46,12 @@ def main(argv=None):
     c.add_argument("task")
     c = sub.add_parser("release")
     c.add_argument("task")
+    c = sub.add_parser("retry", help="give a dead task new attempts")
+    c.add_argument("task")
+    c = sub.add_parser("final", help="human decision on the finished video")
+    c.add_argument("task")
+    c.add_argument("verdict", choices=("approve", "reject"))
+    c.add_argument("--note", default="")
     c = sub.add_parser("hold")
     c.add_argument("task")
     c.add_argument("reason")
@@ -113,6 +119,12 @@ def _run(st, a):
         print("ok")
     elif a.cmd == "release":
         st.release(a.task)
+        print("ok")
+    elif a.cmd == "retry":
+        st.retry(a.task)
+        print("ok")
+    elif a.cmd == "final":
+        st.final_decision(a.task, a.verdict, a.note)
         print("ok")
     elif a.cmd == "hold":
         st.hold(a.task, a.reason)

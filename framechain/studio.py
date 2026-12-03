@@ -253,6 +253,9 @@ class Studio:
                 raise Refused("project already planned")
             scenes = self.scenes(pid)
             art = self._add_task(pid, None, "art_direction", payload={
+                "project": {"hook": proj["data"]["hook"], "scenes": [
+                    {k: s.get(k) for k in ("id", "start_s", "end_s", "source", "visual", "narration", "screen_text")}
+                    for s in scenes]},
                 "deliver": ["concept", "storyboard", "character_sheets", "environments", "palette", "lighting",
                             "framing", "motion_prompts"],
                 "rules": ["9:16 vertical", "one image per file, no collage", "no text inside images",
@@ -357,11 +360,14 @@ class Studio:
         """What the agent holding a task may see: the task, its scene, approved inputs, FrameChain refs."""
         t = self.task(tid)
         ctx = {"task": {k: t[k] for k in ("id", "project_id", "scene_id", "kind", "version", "payload")}}
-        approved = {}
+        approved, ordered = {}, []
         for dep in t["depends_on"] or []:
             d = self.task(dep)
-            approved[d["kind"]] = {"task": d["id"], "outputs": d["outputs"], "result": d["result"]}
-        ctx["inputs"] = approved
+            entry = {"kind": d["kind"], "task": d["id"], "scene_id": d["scene_id"], "outputs": d["outputs"],
+                     "result": d["result"]}
+            approved[d["kind"]] = entry
+            ordered.append(entry)
+        ctx["inputs"], ctx["inputs_list"] = approved, ordered
         if t["scene_id"]:
             ctx["framechain"] = self.framechain_refs(t["project_id"], t["scene_id"])
         ctx["continuity"] = self.continuity(t["project_id"])
@@ -436,7 +442,86 @@ class Studio:
         if not reviews:
             self.tick()
 
-    def review(self, agent, tid, capability, verdict, reasons, evidence):
+    def pending_reviews(self, agent):
+        """Deliveries waiting for a review this agent may give (never its own)."""
+        out = []
+        for row in self.db.execute("SELECT * FROM tasks WHERE status='review' ORDER BY created, rowid").fetchall():
+            caps = [c for c in KINDS[row["kind"]]["reviews"] if c in agent["capabilities"]]
+            if not caps or row["producer"] == agent["id"]:
+                continue
+            done = {r["capability"] for r in self.db.execute(
+                "SELECT capability FROM reviews WHERE task_id=? AND version=?", (row["id"], row["version"]))}
+            caps = [c for c in caps if c not in done]
+            if caps:
+                ctx = self.context(row["id"])
+                ctx["task"]["outputs"] = _u(row["outputs"], {})
+                ctx["task"]["result"] = _u(row["result"], None)
+                ctx["review_capabilities"] = caps
+                out.append(ctx)
+        return out
+
+    def pending_council(self, agent):
+        out = []
+        for row in self.db.execute("SELECT * FROM tasks WHERE kind='council_review' AND status='ready'").fetchall():
+            done = {r["capability"] for r in self.db.execute(
+                "SELECT capability FROM reviews WHERE task_id=? AND version=? AND reviewer=?",
+                (row["id"], row["version"], agent["id"]))}
+            caps = [c for c in COUNCIL if c in agent["capabilities"] and c not in done]
+            if caps:
+                ctx = self.context(row["id"])
+                ctx["council_capabilities"] = caps
+                out.append(ctx)
+        return out
+
+    def may_read(self, agent, tid, digest):
+        """An agent reads an artifact only through a task it holds or may review/evaluate."""
+        row = self._task(tid)
+        allowed = row["lease_agent"] == agent["id"] and row["status"] == "leased"
+        allowed = allowed or (row["status"] == "review" and any(
+            c in agent["capabilities"] for c in KINDS[row["kind"]]["reviews"]))
+        allowed = allowed or (row["kind"] == "council_review" and row["status"] == "ready" and any(
+            c in agent["capabilities"] for c in COUNCIL))
+        if not allowed:
+            raise Refused("no access to artifacts of this task")
+        return self.artifact(row["project_id"], digest)
+
+    def council_note(self, agent, tid, capability, verdict, reasons, evidence, cost_usd=0.0):
+        """One council member's evaluation of the final video (recorded, divergences kept)."""
+        with self.lock:
+            row = self._task(tid)
+            if row["kind"] != "council_review" or row["status"] != "ready":
+                raise Refused("no final video waiting for the council")
+            if capability not in COUNCIL or capability not in agent["capabilities"]:
+                raise Refused("not a council role of this agent")
+            if verdict not in ("approve", "reject") or not reasons or not isinstance(evidence, dict) or \
+                    not any(k in evidence for k in EVIDENCE_KEYS):
+                raise Refused("a council evaluation needs a verdict, reasons and technical evidence")
+            self.db.execute("INSERT INTO reviews (task_id, version, capability, reviewer, verdict, reasons, evidence, "
+                            "ts) VALUES (?,?,?,?,?,?,?,?)", (tid, row["version"], capability, agent["id"], verdict,
+                                                             reasons, _j(evidence), self.clock()))
+            self.db.execute("UPDATE projects SET spent_usd=spent_usd+? WHERE id=?", (float(cost_usd or 0),
+                                                                                       row["project_id"]))
+            self.event(row["project_id"], tid, agent["id"], "council." + verdict,
+                       {"capability": capability, "reasons": reasons[:500], "cost_usd": cost_usd})
+
+    def final_decision(self, tid, verdict, note="", actor="operator"):
+        """Human decision on the finished video, after the council evaluations."""
+        with self.lock:
+            row = self._task(tid)
+            if row["kind"] != "council_review" or row["status"] != "ready":
+                raise Refused("no final video waiting for a decision")
+            notes = self.reviews(tid)
+            if verdict == "approve" and not notes:
+                raise Refused("the council has not evaluated this video yet")
+            self.event(row["project_id"], tid, actor, "final." + verdict, {"note": note[:500],
+                                                                           "council": len(notes)})
+            if verdict == "approve":
+                self._set(tid, "approved", producer=actor)
+                self.db.execute("UPDATE projects SET status='approved' WHERE id=?", (row["project_id"],))
+            else:
+                self._set(tid, "held", held_reason="change requested: " + note[:200])
+
+    def review(self, agent, tid, capability, verdict, reasons, evidence, cost_usd=0.0):
         """A reviewer's decision. Evidence must hold technical facts, not only text."""
         with self.lock:
             row = self._task(tid)
@@ -454,8 +539,11 @@ class Studio:
             self.db.execute("INSERT INTO reviews (task_id, version, capability, reviewer, verdict, reasons, evidence, "
                             "ts) VALUES (?,?,?,?,?,?,?,?)", (tid, row["version"], capability, agent["id"], verdict,
                                                              reasons, _j(evidence), self.clock()))
+            self.db.execute("UPDATE projects SET spent_usd=spent_usd+? WHERE id=?", (float(cost_usd or 0),
+                                                                                       row["project_id"]))
             self.event(row["project_id"], tid, agent["id"], "review." + verdict, {"capability": capability,
-                                                                                 "reasons": reasons[:500]})
+                                                                                 "reasons": reasons[:500],
+                                                                                 "cost_usd": cost_usd})
             if verdict == "reject":
                 self._reopen(row, reasons, agent["id"])
                 return "rejected"
@@ -518,6 +606,16 @@ class Studio:
                 raise Refused("only non-budget holds can be released")
             deps = _u(row["depends_on"], [])
             self._set(tid, "blocked" if deps else "ready", held_reason=None)
+            self.tick()
+
+    def retry(self, tid, actor="operator"):
+        """Operator gives a dead task a fresh set of attempts (e.g. after topping up a provider)."""
+        with self.lock:
+            row = self._task(tid)
+            if row["status"] != "dead":
+                raise Refused("only dead tasks can be retried")
+            self._set(tid, "ready", attempts=0)
+            self.event(row["project_id"], tid, actor, "task.retry_by_operator", {})
             self.tick()
 
     def hold(self, tid, reason, actor="operator"):
