@@ -17,6 +17,8 @@ from universal_tools.service import UnixServer
 
 from .studio import Refused
 
+MAX_CONNECTIONS = 32   # concurrent connections; extra ones are closed at once
+HEADER_TIMEOUT_S = 30  # a client that stalls before sending its request is dropped
 MAX_REQUEST = 48 << 20  # replies (artifact/get) may be larger: they carry one artifact
 ROUTES = ("/whoami", "/claim", "/heartbeat", "/context", "/artifact/put", "/artifact/get", "/complete", "/fail",
           "/review", "/reviews/pending", "/council", "/council/pending")
@@ -25,6 +27,7 @@ ROUTES = ("/whoami", "/claim", "/heartbeat", "/context", "/artifact/put", "/arti
 def make_handler(studio):
     class Handler(BaseHTTPRequestHandler):
         server_version = "oc-framechain"
+        timeout = HEADER_TIMEOUT_S  # applied by StreamRequestHandler.setup(), before headers are read
         sys_version = ""
 
         def log_message(self, *args):
@@ -57,13 +60,13 @@ def make_handler(studio):
                 data = json.loads(self.rfile.read(size) or b"{}")
                 if not isinstance(data, dict):
                     raise ValueError
-            except ValueError:
+            except (ValueError, RecursionError):  # RecursionError: absurdly nested JSON
                 return self.reply(400, {"error": "invalid json"})
             try:
                 return self.reply(200, self.route(agent, data))
             except Refused as exc:
                 return self.reply(403, {"error": str(exc)})
-            except (LookupError, ValueError, TypeError):
+            except (LookupError, ValueError, TypeError, RecursionError):
                 return self.reply(400, {"error": "invalid request"})
 
         def route(self, agent, data):
@@ -115,6 +118,32 @@ def make_handler(studio):
     return Handler
 
 
+def _bounded(server_cls):
+    """Caps the number of handler threads (one per connection in ThreadingMixIn)."""
+    import threading
+
+    class Bounded(server_cls):
+        slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self.slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.slots.release()
+
+    return Bounded
+
+
 def serve(studio, socket_path, mode=0o660):
     if UnixServer is None:
         raise RuntimeError("needs Unix domain sockets")
@@ -125,7 +154,7 @@ def serve(studio, socket_path, mode=0o660):
         path.unlink()
     old = os.umask(0o117)
     try:
-        server = UnixServer(str(path), make_handler(studio))
+        server = _bounded(UnixServer)(str(path), make_handler(studio))
     finally:
         os.umask(old)
     os.chmod(path, mode)

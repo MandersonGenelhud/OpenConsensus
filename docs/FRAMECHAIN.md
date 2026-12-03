@@ -111,6 +111,25 @@ needed only for a model-as-a-service business above US$ 20M in revenue. Human ov
 required for consequential decisions, and here the final approval of a video is always a human's.
 This repository ships no weights, only a client.
 
+## Local attack simulation (2026-12-03)
+
+The agent endpoint was attacked locally by an authenticated but hostile agent (17 attempts).
+Findings that were fixed, each with a regression test:
+
+| Finding | Impact | Fix |
+|---|---|---|
+| Negative or NaN cost accepted in `/complete`, `/review`, `/council` | an agent could lower `spent_usd` and unlock the budget gate | costs must be finite and between 0 and 50 USD per call (`_cost`) |
+| Deeply nested JSON raised `RecursionError` | the connection dropped without a reply | clean 400 |
+| Stalled connections created one thread each, with no limit | resource exhaustion by any socket user | at most 32 concurrent connections, 30 s header timeout |
+| No artifact quota | disk filling | 4 GiB per project |
+| ffprobe on agent files with every protocol enabled | URL or playlist fetching from a crafted file | `-protocol_whitelist file` |
+
+Held without change: no token or a wrong token (401), operator routes over the socket (404),
+`../` in an artifact id (403), finishing another agent's task, reviewing without the capability,
+council votes by non-members (403), oversized bodies (413), chunked bodies (refused). Socket
+`0660`, home `0700`. Not covered: a test against the deployed VPS (not installed yet), a
+fuzzing campaign of FFmpeg parsers, and an external audit.
+
 ## Using it (operator)
 
 ```bash

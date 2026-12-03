@@ -12,6 +12,7 @@ import struct
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import zlib
 
@@ -226,6 +227,18 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(refs["previous_scene"], self.p["scenes"][1]["id"])
         self.assertIn("import_broll.start", refs["previous_frames"])
 
+    def test_artifact_quota(self):
+        from framechain import studio as studio_mod
+        path = png(os.path.join(self.dir, "q.png"), 1080, 1920)
+        old = studio_mod.MAX_PROJECT_BYTES
+        studio_mod.MAX_PROJECT_BYTES = os.path.getsize(path) + 10
+        try:
+            self.st.put_artifact(self.pid, path, origin="test")
+            with self.assertRaises(Refused):
+                self.st.put_artifact(self.pid, png(os.path.join(self.dir, "q2.png"), 1080, 1921), origin="test")
+        finally:
+            studio_mod.MAX_PROJECT_BYTES = old
+
     def test_scene_source_decision(self):
         sid = self.p["scenes"][1]["id"]
         self.st.set_scene_source(sid, "generated")
@@ -377,12 +390,38 @@ class ServiceTests(unittest.TestCase):
             tid = body["task"]["task"]["id"]
             status, art = call("/artifact/put", {"task": tid, "base64": base64.b64encode(b'{"a":1}').decode()})
             self.assertEqual(status, 200)
+            # attacks found by the local attack simulation of 2026-12-03, kept as regressions
+            for forged in (-100, "nan", "inf", 1e9):  # a negative cost would unlock the budget gate
+                self.assertEqual(call("/complete", {"task": tid, "outputs": {"bible": art["sha256"]},
+                                                    "result": {"ok": 1}, "cost_actual_usd": forged})[0], 403)
+            self.assertEqual(st.project(p["id"])["spent_usd"], 0)
+            c = http.client.HTTPConnection("localhost")
+            c.sock = socket.socket(socket.AF_UNIX)
+            c.sock.connect(sock)
+            c.request("POST", "/claim", b"[" * 100000 + b"]" * 100000, {"Authorization": "Bearer " + token})
+            self.assertEqual(c.getresponse().status, 400)  # deeply nested JSON: clean 400, no dropped thread
             self.assertEqual(call("/complete", {"task": tid, "outputs": {"bible": art["sha256"]},
                                                 "result": {"ok": 1}})[0], 200)
             self.assertEqual(st.task(tid)["status"], "review")
             self.assertEqual(call("/review", {"task": tid, "capability": "narrative_review", "verdict": "approve",
                                               "reasons": "x", "evidence": {"checks": [1]}})[0], 403)
             self.assertTrue(st.agents()[0]["connected"])
+            from framechain import service
+            hung = []
+            for _ in range(service.MAX_CONNECTIONS + 20):  # stalled clients cannot spawn unbounded threads
+                h = socket.socket(socket.AF_UNIX)
+                try:
+                    h.connect(sock)
+                    h.send(b"POST /whoami HTTP/1.1\r\n")
+                except OSError:
+                    pass
+                hung.append(h)
+            time.sleep(0.5)
+            self.assertLessEqual(threading.active_count(), service.MAX_CONNECTIONS + 8)
+            for h in hung:
+                h.close()
+            time.sleep(0.5)
+            self.assertEqual(call("/whoami", {})[0], 200)
             server.shutdown()
             server.server_close()
         finally:

@@ -86,6 +86,21 @@ class Refused(Exception):
     """The orchestrator refused an operation (permission, state or validation)."""
 
 
+MAX_REPORTED_COST = 50.0       # USD per single call: anything above is a bug or a forgery
+MAX_PROJECT_BYTES = 4 << 30    # artifact quota per project (agents cannot fill the disk)
+
+
+def _cost(value):
+    """Costs reported by agents: finite, never negative (a negative cost would unlock the budget gate)."""
+    try:
+        usd = float(value or 0)
+    except (TypeError, ValueError):
+        raise Refused("cost must be a number") from None
+    if not (0.0 <= usd <= MAX_REPORTED_COST):  # also false for NaN and inf
+        raise Refused("cost out of range (0..%g USD)" % MAX_REPORTED_COST)
+    return usd
+
+
 def _j(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True)
 
@@ -403,6 +418,9 @@ class Studio:
 
     # ------------------------------------------------------------ artifacts
     def put_artifact(self, pid, path, origin):
+        used = self.db.execute("SELECT COALESCE(SUM(bytes), 0) FROM artifacts WHERE project_id=?", (pid,)).fetchone()[0]
+        if used + os.path.getsize(path) > MAX_PROJECT_BYTES:
+            raise Refused("artifact quota of this project reached")
         info = media.probe(path)
         digest = info["sha256"]
         dest = self.home / "artifacts" / digest[:2] / digest
@@ -436,7 +454,7 @@ class Studio:
         """outputs: {role: artifact sha256}. Validates media, then opens the reviews."""
         with self.lock:
             row = self._own(agent, tid)
-            self._accept(row, agent["id"], outputs, result, cost_actual_usd)
+            self._accept(row, agent["id"], outputs, result, _cost(cost_actual_usd))
 
     def _accept(self, row, actor, outputs, result, cost):
         spec = KINDS[row["kind"]]
@@ -510,6 +528,7 @@ class Studio:
 
     def council_note(self, agent, tid, capability, verdict, reasons, evidence, cost_usd=0.0):
         """One council member's evaluation of the final video (recorded, divergences kept)."""
+        cost_usd = _cost(cost_usd)
         with self.lock:
             row = self._task(tid)
             if row["kind"] != "council_review" or row["status"] != "ready":
@@ -546,6 +565,7 @@ class Studio:
 
     def review(self, agent, tid, capability, verdict, reasons, evidence, cost_usd=0.0):
         """A reviewer's decision. Evidence must hold technical facts, not only text."""
+        cost_usd = _cost(cost_usd)
         with self.lock:
             row = self._task(tid)
             if row["status"] != "review":

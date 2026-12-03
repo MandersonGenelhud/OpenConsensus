@@ -40,7 +40,9 @@ def ffprobe(path):
     exe = shutil.which("ffprobe")
     if not exe:
         return None
-    out = subprocess.run([exe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path],
+    # Files come from agents: ffprobe may open local files only (no http, no playlists fetching URLs).
+    out = subprocess.run([exe, "-v", "error", "-protocol_whitelist", "file", "-print_format", "json",
+                          "-show_format", "-show_streams", path],
                          capture_output=True, timeout=60)
     if out.returncode != 0:
         return None
