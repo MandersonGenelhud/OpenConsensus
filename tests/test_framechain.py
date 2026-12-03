@@ -248,6 +248,99 @@ class StudioTests(unittest.TestCase):
         self.assertEqual(motion.select_engine("compositing"), "ffmpeg_kenburns")
 
 
+class _FakeAgent:
+    """Stands in for the orchestrator socket: records what the worker sends."""
+
+    def __init__(self):
+        self.calls = []
+
+    def call(self, route, body=None):
+        self.calls.append((route, body))
+        return {"ok": True}
+
+
+class _FakeErgo:
+    """Local OpenAI-compatible endpoint (no network, no paid call)."""
+
+    def __init__(self, reply):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        outer, self.requests = self, []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.requests.append((self.path, dict(self.headers), body))
+                raw = json.dumps({"choices": [{"message": {"content": reply}}],
+                                  "usage": {"prompt_tokens": 1000, "completion_tokens": 2000}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = "http://127.0.0.1:%d/v1" % self.srv.server_port
+
+    def close(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class ErgoWorkerTests(unittest.TestCase):
+    def rv(self, manifest_change=None):
+        scene = roteiro.parse(SCRIPT)[0]["scenes"][0]
+        manifest = motion.draft_manifest(scene, start_image="ab" * 32)
+        manifest.update(manifest_change or {})
+        return {"task": {"id": "t1", "payload": {"scene": scene}, "result": manifest}}
+
+    def run_review(self, reply, base_kwargs, manifest_change=None):
+        from framechain import workers
+        fake = _FakeErgo(reply)
+        try:
+            agent = _FakeAgent()
+            kwargs = dict(base_kwargs)
+            if kwargs.pop("bedrock", False):
+                w = workers.ErgoWorker(agent, log=lambda *_: None)
+                w.api.base = fake.base  # same request shape, local endpoint instead of Bedrock
+            else:
+                w = workers.ErgoWorker(agent, base=fake.base, log=lambda *_: None, **kwargs)
+            w.review(self.rv(manifest_change), "pipeline_review")
+            return agent.calls[-1][1], fake.requests[-1]
+        finally:
+            fake.close()
+
+    def test_bedrock_request_and_cost(self):
+        sent, (path, headers, body) = self.run_review(
+            '{"verdict": "approve", "reasons": "duration matches", "checks": ["duration"]}', {"bedrock": True})
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(headers["Authorization"], "Bearer proxy-injected")  # key only via the proxy
+        self.assertEqual(body["model"], "global.amazon.ergo-1.0")
+        self.assertEqual(body["reasoning_effort"], "medium")
+        self.assertGreaterEqual(body["max_completion_tokens"], 8192)
+        self.assertNotIn("temperature", body)
+        self.assertEqual(sent["verdict"], "approve")
+        self.assertAlmostEqual(sent["cost_usd"], (1000 * 1.0 + 2000 * 3.0) / 1e6)  # US$ 1 / 3 per 1M
+        self.assertTrue(sent["evidence"]["usage"]["price_verified"])
+
+    def test_self_hosted_sampling_and_code_checks_win(self):
+        sent, (_, _, body) = self.run_review('{"verdict": "approve", "reasons": "fine"}', {},
+                                             manifest_change={"duration_s": 1})
+        self.assertEqual(body["model"], "Amazon-FMR/Ergo")
+        self.assertEqual((body["temperature"], body["top_p"]), (1.0, 0.99))
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(sent["verdict"], "reject")  # the model cannot cancel an automatic error
+        self.assertEqual(sent["cost_usd"], 0.0)
+        self.assertFalse(sent["evidence"]["usage"]["price_verified"])
+
+    def test_invalid_reply_is_a_rejection(self):
+        sent, _ = self.run_review("not json at all", {})
+        self.assertEqual(sent["verdict"], "reject")
+        self.assertIn("not valid JSON", sent["reasons"])
+
+
 def _unix_ok():
     from universal_tools.service import UnixServer
     return hasattr(socket, "AF_UNIX") and UnixServer is not None

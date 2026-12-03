@@ -85,6 +85,32 @@ Model Garden pricing, github.com/Wan-Video/Wan2.2, github.com/Tencent-Hunyuan/Hu
 github.com/Lightricks/LTX-2, remotion.dev/docs/license, developers.openai.com image-generation guide,
 AWS Bedrock model cards and pricing).
 
+## Amazon Ergo-1.0 as the pipeline-integrity reviewer
+
+`python -m framechain.workers ergo` connects Amazon Ergo-1.0 (Amazon FMR, open weights, released
+2026-12-01) as an agent with the `pipeline_review` capability. It does two jobs: a second opinion
+on motion manifests, and the pipeline seat on the council, where it audits the final video from
+ffprobe measurements. Ergo takes text only, so it never sees frames. The other rules still hold:
+code checks always override the model, a reply that is not valid JSON counts as a rejection, and
+Ergo produces nothing, so it can never review its own work.
+
+| Backend | How | Cost (per 1M tokens) | Requirements |
+|---|---|---|---|
+| Amazon Bedrock (default) | Chat Completions at `https://bedrock-runtime.<region>.amazonaws.com/openai/v1`, model `global.amazon.ergo-1.0` (or `us.amazon.ergo-1.0`), `reasoning_effort`, `max_completion_tokens` >= 8192 | input US$ 1.00, output US$ 3.00 (US geo: 1.10 / 3.30) | Bedrock long-term API key (Bearer). Cross-Region inference only; zero data retention |
+| Self-hosted (vLLM / SGLang) | `--ergo-base http://<gpu-node>:<port>/v1`, model `Amazon-FMR/Ergo`, temperature 1.0, top_p 0.99 | your own hardware (recorded as 0, `price_verified=false`) | 626 GB MXFP4 weights (1.1T MoE, 55B active): a multi-GPU node. **Never the shared VPS** |
+
+```
+python -m framechain register-agent ergo ai amazon pipeline_review
+python -m framechain.workers ergo --socket <sock> --token-file <token>                 # Bedrock
+python -m framechain.workers ergo --socket <sock> --token-file <token> --ergo-base URL # self-hosted
+```
+
+Licence: Amazon Ergo Open-Weights License plus its Acceptable Use Policy. Commercial use is
+allowed. Anyone who redistributes the weights must include the licence. A separate agreement is
+needed only for a model-as-a-service business above US$ 20M in revenue. Human oversight is
+required for consequential decisions, and here the final approval of a video is always a human's.
+This repository ships no weights, only a client.
+
 ## Using it (operator)
 
 ```bash

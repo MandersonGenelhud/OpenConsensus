@@ -6,6 +6,10 @@
   placeholder) or the operator passes a key file.
 * ``gemini``: continuity review of keyframes and the continuity council seat
   (OpenAI-compatible endpoint of the Gemini API, images sent inline).
+* ``ergo``: Amazon Ergo-1.0 (open weights, text only, always reasons) as the pipeline-integrity
+  reviewer: second opinion on motion manifests and a council seat that audits the final
+  video from ffprobe facts. Same OpenAI-compatible Chat Completions call for Amazon Bedrock
+  (``bedrock-runtime.<region>.amazonaws.com/openai/v1``) or a self-hosted vLLM/SGLang server.
 * ``executor``: scene rendering and final assembly with FFmpeg in the sandbox, plus the
   technical QA seat (ffprobe measurements, no model involved).
 
@@ -35,7 +39,14 @@ PRICES = {
     # Gemini 2.5 Flash is closed to new users (API reply of 2026-12-03). Price of the replacement
     # not verified yet: tokens are recorded, USD stays 0 and results carry price_verified=False.
     "gemini-3.5-flash-lite": {"in": None, "out": None, "verified": False},
+    # Amazon Ergo-1.0 on Bedrock, on-demand Standard tier (Bedrock model card, read 2026-12-03).
+    "global.amazon.ergo-1.0": {"in": 1.00, "out": 3.00},
+    "us.amazon.ergo-1.0": {"in": 1.10, "out": 3.30},
 }
+# Ergo backends. Self-hosting needs the 626 GB MXFP4 weights on a multi-GPU node (never the
+# shared VPS); its token price is the operator's own hardware, recorded as 0 and unverified.
+ERGO_BEDROCK = "https://bedrock-runtime.%s.amazonaws.com/openai/v1"
+ERGO_SELF_MODEL = "Amazon-FMR/Ergo"
 OPENAI = "https://api.openai.com/v1"
 GEMINI = "https://generativelanguage.googleapis.com/v1beta/openai"
 IMAGE_MODEL, TEXT_MODEL, GEMINI_MODEL = "gpt-image-2.6-sunburst", "gpt-6.2-sol", "gemini-3.5-flash-lite"
@@ -348,6 +359,99 @@ class GeminiWorker(Worker):
         self.log("  council %s: %s" % (out.get("verdict"), out.get("reasons", "")[:160]))
 
 
+class ErgoWorker(Worker):
+    """Amazon Ergo-1.0 as the pipeline-integrity reviewer (text only: no frames, no images).
+
+    It produces nothing, so it never reviews its own work. Each verdict is combined with the
+    automatic checks: Ergo can add a rejection, never cancel one found by the code.
+    """
+    review_caps = ("pipeline_review",)
+
+    def __init__(self, client, base=None, model="global.amazon.ergo-1.0", key="proxy-injected",
+                 region="us-west-2", effort="medium", log=print):
+        super().__init__(client, log)
+        self.self_hosted = base is not None
+        self.model = model if not self.self_hosted or model != "global.amazon.ergo-1.0" else ERGO_SELF_MODEL
+        self.api = Http(base or ERGO_BEDROCK % region, key)
+        self.effort = effort
+
+    def chat(self, system, user):
+        body = {"model": self.model, "messages": [{"role": "system", "content": system},
+                                                  {"role": "user", "content": user}],
+                "max_completion_tokens": 8192}  # reasoning shares this budget (model card: keep >= 8192)
+        if self.self_hosted:
+            body.update(temperature=1.0, top_p=0.99)  # sampling recommended on the Hugging Face card
+        else:
+            body["reasoning_effort"] = self.effort  # low|medium|high|xhigh|max on Bedrock
+        out = self.api.post("/chat/completions", body, timeout=600)
+        u = out.get("usage", {})
+        tin, tout = u.get("prompt_tokens", 0), u.get("completion_tokens", 0)
+        price = PRICES.get(self.model)
+        usage = {"model": self.model, "backend": "self-hosted" if self.self_hosted else "bedrock",
+                 "input_tokens": tin, "output_tokens": tout,
+                 "usd": text_cost(self.model, tin, tout) if price else 0.0, "price_verified": bool(price)}
+        return out["choices"][0]["message"].get("content") or "", usage
+
+    def ask(self, system, facts):
+        text, usage = self.chat(system + " Reply only with JSON {verdict: approve|reject, reasons: string, "
+                                "checks: [string]}.", "\n".join(facts))
+        try:
+            out = _json_from(text)
+        except ValueError:
+            out = {"verdict": "reject", "reasons": "reply was not valid JSON", "checks": []}
+        if out.get("verdict") not in ("approve", "reject"):
+            out["verdict"] = "reject"
+        return out, usage
+
+    def review(self, rv, cap):  # pipeline_review of motion manifests
+        from .motion import validate_manifest
+        scene = rv["task"]["payload"]["scene"]
+        manifest = rv["task"]["result"]
+        errors = validate_manifest(manifest, scene)
+        out, usage = self.ask(
+            "You audit motion manifests of a vertical-video pipeline for integrity: duration equal to the scene, "
+            "category allowed for the engine, start image present, no risky deformation, cost proportional. "
+            "Reject only for concrete problems and name them.",
+            ["Scene: " + json.dumps(scene, ensure_ascii=False), "Manifest: " + json.dumps(manifest, ensure_ascii=False),
+             "Automatic validation errors: " + json.dumps(errors)])
+        verdict = "reject" if errors else out["verdict"]
+        self.c.call("review", {"task": rv["task"]["id"], "capability": cap, "verdict": verdict,
+                               "reasons": out.get("reasons") or "; ".join(errors) or "no reason given",
+                               "evidence": {"checks": list(out.get("checks") or []) + [
+                                   "validate_manifest: %d errors" % len(errors)], "usage": usage},
+                               "cost_usd": usage["usd"]})
+        self.log("  %s (%s)" % (verdict, (out.get("reasons") or "")[:120]))
+
+    def council(self, cn, cap):  # pipeline_review of the finished video, from measurements only
+        raw, info = self.final_video(cn)
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as tmp:
+            tmp.write(raw)
+            tmp.flush()
+            probe = media.probe(tmp.name)
+        streams = probe["ffprobe"]["streams"]
+        facts = {"duration_s": probe["duration_s"], "sha256": info["sha256"],
+                 "streams": [{k: s.get(k) for k in ("type", "codec", "width", "height", "fps", "frames",
+                                                     "sample_rate", "channels")} for s in streams],
+                 "spec": {"size": [1080, 1920], "duration_s": 30, "audio": "required"}}
+        assemble = cn["inputs"].get("assemble", {})
+        out, usage = self.ask(
+            "You are the pipeline-integrity seat of a review council. From ffprobe measurements and the assembly "
+            "record, check the delivery against the spec (size, duration, frame rate, audio present, frame count "
+            "consistent with duration) and that the record is complete.",
+            ["Measurements: " + json.dumps(facts), "Assembly record: " + json.dumps(
+                assemble.get("result") or {}, ensure_ascii=False)[:20000]])
+        video = [s for s in streams if s["type"] == "video"]
+        measured_ok = bool(video) and (video[0]["width"], video[0]["height"]) == (1080, 1920) and \
+            abs(probe["duration_s"] - 30) <= 0.1
+        verdict = out["verdict"] if measured_ok else "reject"
+        self.c.call("council", {"task": cn["task"]["id"], "capability": cap, "verdict": verdict,
+                                "reasons": out.get("reasons") or "resolution or duration out of spec",
+                                "evidence": {"ffprobe": probe["ffprobe"], "sha256": info["sha256"],
+                                             "checks": list(out.get("checks") or []), "usage": usage},
+                                "cost_usd": usage["usd"]})
+        self.log("  council %s: %s" % (verdict, (out.get("reasons") or "")[:160]))
+
+
 class ExecutorWorker(Worker):
     kinds = ("motion_render", "assemble")
 
@@ -428,14 +532,19 @@ class ExecutorWorker(Worker):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="python -m framechain.workers")
-    ap.add_argument("worker", choices=("openai", "gemini", "executor"))
+    ap.add_argument("worker", choices=("openai", "gemini", "ergo", "executor"))
     ap.add_argument("--socket", required=True)
     ap.add_argument("--token-file", required=True)
     ap.add_argument("--loop", type=float, default=0, help="poll every N seconds (0 = one pass)")
     ap.add_argument("--sandbox", default="local", choices=("local", "container"))
+    ap.add_argument("--ergo-base", help="self-hosted vLLM/SGLang base URL (default: Amazon Bedrock)")
+    ap.add_argument("--ergo-model", default="global.amazon.ergo-1.0",
+                    help="Bedrock inference profile (global./us.amazon.ergo-1.0) or served model name")
+    ap.add_argument("--ergo-region", default="us-west-2")
     a = ap.parse_args(argv)
     client = AgentClient(a.socket, read_token(a.token_file))
     worker = {"openai": lambda: OpenAIWorker(client), "gemini": lambda: GeminiWorker(client),
+              "ergo": lambda: ErgoWorker(client, a.ergo_base, a.ergo_model, region=a.ergo_region),
               "executor": lambda: ExecutorWorker(client, a.sandbox)}[a.worker]()
     while True:
         n = worker.run_once()

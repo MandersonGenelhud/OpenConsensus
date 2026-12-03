@@ -28,3 +28,7 @@ its own license):
 
 OpenConsensus talks to these programs only as separate processes or over
 their network API; it does not link to them.
+
+Amazon Ergo-1.0 (huggingface.co/Amazon-FMR/Ergo) is an optional external model used through
+its API by framechain/workers.py; no weights are included. Its use is governed by the Amazon
+Ergo Open-Weights License and Acceptable Use Policy (or the AWS Service Terms on Bedrock).
