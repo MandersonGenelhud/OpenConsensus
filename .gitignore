@@ -233,3 +233,8 @@ config.local.json
 *.key
 *.db
 *.sqlite3*
+
+# FrameChain: private scripts and studio state never go to git
+private/
+*roteiros*.md
+.oc-studio/

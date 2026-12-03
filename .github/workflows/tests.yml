@@ -114,7 +114,7 @@ jobs:
       - name: Install FFmpeg (distribution package)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
           ffmpeg -hide_banner -version | head -1
       - name: Build the FFmpeg executor image (digest-pinned base)
         run: |
@@ -129,3 +129,9 @@ jobs:
           grep -E "^OK" "$RUNNER_TEMP/universal.log"
           # The real-backend tests must have run, not been skipped.
           if grep -E "(test_ffmpeg_pipeline_real_outputs|test_no_network_and_unprivileged|test_timeout_kills_backend) \(test_universal_real.LocalSandboxReal.*skipped|shares_with_bob.*skipped" "$RUNNER_TEMP/universal.log"; then exit 1; fi
+      - name: FrameChain studio, real FFmpeg render as root (synthetic script)
+        run: |
+          sudo "$RUNNER_TEMP/oc-venv/bin/python" -m unittest -v tests/test_framechain.py 2>&1 | tee "$RUNNER_TEMP/framechain.log"
+          if grep -E "^(FAIL|ERROR):" "$RUNNER_TEMP/framechain.log"; then exit 1; fi
+          grep -E "^OK" "$RUNNER_TEMP/framechain.log"
+          if grep -E "test_render_vertical_video.*skipped" "$RUNNER_TEMP/framechain.log"; then exit 1; fi

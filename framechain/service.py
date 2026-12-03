@@ -1,0 +1,117 @@
+"""Agent endpoint of the orchestrator: HTTP over a Unix socket, one bearer token per agent.
+
+Identity comes only from the token (stored as sha256). Agents can: whoami,
+claim, heartbeat, context, put an artifact into the project of a task they hold,
+complete, fail and review. Budgets, imports, holds, sources and final approval
+are operator-only (CLI). No TCP port is opened.
+"""
+import base64
+import json
+import os
+import stat
+import tempfile
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+
+from universal_tools.service import UnixServer
+
+from .studio import Refused
+
+MAX_REQUEST = 48 << 20
+ROUTES = ("/whoami", "/claim", "/heartbeat", "/context", "/artifact/put", "/complete", "/fail", "/review")
+
+
+def make_handler(studio):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "oc-framechain"
+        sys_version = ""
+
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            self.connection.settimeout(60)
+            auth = self.headers.get("Authorization", "")
+            agent = studio.authenticate(auth[7:]) if auth.startswith("Bearer ") else None
+            if agent is None:
+                return self.reply(401, {"error": "unauthorized"})
+            if self.path not in ROUTES or self.headers.get("Transfer-Encoding"):
+                return self.reply(404, {"error": "unknown route"})
+            try:
+                size = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                size = -1
+            if not 0 <= size <= MAX_REQUEST:
+                self.close_connection = True
+                return self.reply(413, {"error": "request too large"})
+            try:
+                data = json.loads(self.rfile.read(size) or b"{}")
+                if not isinstance(data, dict):
+                    raise ValueError
+            except ValueError:
+                return self.reply(400, {"error": "invalid json"})
+            try:
+                return self.reply(200, self.route(agent, data))
+            except Refused as exc:
+                return self.reply(403, {"error": str(exc)})
+            except (LookupError, ValueError, TypeError):
+                return self.reply(400, {"error": "invalid request"})
+
+        def route(self, agent, data):
+            p = self.path
+            if p == "/whoami":
+                return agent
+            if p == "/claim":
+                return {"task": studio.claim(agent, data.get("kinds"))}
+            tid = data.get("task")
+            if p == "/heartbeat":
+                studio.heartbeat(agent, tid)
+                return {"ok": True}
+            if p == "/context":
+                studio._own(agent, tid)
+                return studio.context(tid)
+            if p == "/artifact/put":
+                row = studio._own(agent, tid)
+                raw = base64.b64decode(data.get("base64", ""), validate=True)
+                with tempfile.NamedTemporaryFile(delete=False) as tmp:
+                    tmp.write(raw)
+                try:
+                    return studio.put_artifact(row["project_id"], tmp.name, origin="agent:" + agent["id"])
+                finally:
+                    os.unlink(tmp.name)
+            if p == "/complete":
+                studio.complete(agent, tid, data.get("outputs") or {}, data.get("result"),
+                                float(data.get("cost_actual_usd") or 0))
+                return {"ok": True}
+            if p == "/fail":
+                studio.fail(agent, tid, data.get("error", ""))
+                return {"ok": True}
+            return {"status": studio.review(agent, tid, data.get("capability"), data.get("verdict"),
+                                            data.get("reasons", ""), data.get("evidence"))}
+
+    return Handler
+
+
+def serve(studio, socket_path, mode=0o660):
+    if UnixServer is None:
+        raise RuntimeError("needs Unix domain sockets")
+    path = Path(socket_path)
+    if path.exists() or path.is_symlink():
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            raise RuntimeError("refusing to replace a non-socket file")
+        path.unlink()
+    old = os.umask(0o117)
+    try:
+        server = UnixServer(str(path), make_handler(studio))
+    finally:
+        os.umask(old)
+    os.chmod(path, mode)
+    return server
