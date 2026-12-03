@@ -129,15 +129,20 @@ def make_handler(gateway, tokens):
     return Handler
 
 
-class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+if hasattr(socketserver, "UnixStreamServer"):  # not on Windows: the service is POSIX-only
+    class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
 
-    def get_request(self):
-        sock, _ = super().get_request()
-        return sock, ("unix", 0)
+        def get_request(self):
+            sock, _ = super().get_request()
+            return sock, ("unix", 0)
+else:
+    UnixServer = None
 
 
 def serve(gateway, tokens, socket_path, group_mode=0o660):
+    if UnixServer is None:
+        raise RuntimeError("the tools service needs Unix domain sockets (Linux/macOS)")
     path = Path(socket_path)
     if path.exists() or path.is_symlink():
         if not stat.S_ISSOCK(os.lstat(path).st_mode):
