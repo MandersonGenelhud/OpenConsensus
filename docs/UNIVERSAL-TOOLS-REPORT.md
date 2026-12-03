@@ -111,4 +111,17 @@ CI: see section 5.
 
 ## 5. CI
 
-Filled in after the push (run id and per-job result).
+Run [47035915141](https://github.com/MandersonGenelhud/OpenConsensus/actions/runs/47035915141)
+on `cf28091`: **all 7 jobs green**: Ubuntu/Windows × Python 3.10/3.12,
+dependency-audit (including shellcheck of `tools/universal-evidence.sh`),
+isolated-container (unchanged broker gate) and the new **universal-tools-real**.
+The last one installs FFmpeg, builds the image and runs the real tests in the
+rootless container and in the local sandbox as root, plus the MCP + broker
+end-to-end test. LibreOffice is not installed on the runner, so that one test
+skips there (it passed in this session).
+
+The two earlier runs on this branch failed and were fixed:
+- `525ee1d`: on Windows, the service imported `socketserver.UnixStreamServer`,
+  which only exists on POSIX;
+- `a427189` and before: the CI log checks themselves were wrong, while all tests
+  were OK.
