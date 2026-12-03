@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import secrets
+import socket
 import socketserver
 import stat
 import threading
@@ -21,6 +22,8 @@ from pathlib import Path
 from .gateway import Denied
 
 MAX_REQUEST = 12 << 20
+MAX_CONNECTIONS = 8
+REQUEST_READ_TIMEOUT = 10
 ROUTES = ("/discover", "/submit", "/status", "/result", "/artifact/put", "/artifact/info")
 
 
@@ -68,6 +71,24 @@ def make_handler(gateway, tokens):
         server_version = "oc-tools"
         sys_version = ""
 
+        def setup(self):
+            super().setup()
+            # Deadline includes request line, headers and body, not job execution.
+            self.connection.settimeout(self.server.read_timeout)
+            self.read_deadline = threading.Timer(self.server.read_timeout, self._expire_read)
+            self.read_deadline.daemon = True
+            self.read_deadline.start()
+
+        def _expire_read(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def finish(self):
+            self.read_deadline.cancel()
+            super().finish()
+
         def log_message(self, *args):  # no request logging (bodies/tokens never logged)
             pass
 
@@ -80,7 +101,6 @@ def make_handler(gateway, tokens):
             self.wfile.write(body)
 
         def do_POST(self):
-            self.connection.settimeout(30)
             auth = self.headers.get("Authorization", "")
             principal = tokens.lookup(auth[7:]) if auth.startswith("Bearer ") else None
             if principal is None:
@@ -95,11 +115,18 @@ def make_handler(gateway, tokens):
                 self.close_connection = True
                 return self.reply(413, {"error": "request too large"})
             try:
-                data = json.loads(self.rfile.read(size) or b"{}")
+                raw = self.rfile.read(size)
+                if len(raw) != size:
+                    return self.reply(400, {"error": "incomplete request"})
+                self.read_deadline.cancel()
+                data = json.loads(raw or b"{}")
                 if not isinstance(data, dict):
                     raise ValueError
-            except ValueError:
+            except (ValueError, RecursionError):
                 return self.reply(400, {"error": "invalid json"})
+            except (TimeoutError, OSError):
+                self.close_connection = True
+                return
             room, agent = principal
             try:
                 if self.path == "/discover":
@@ -132,6 +159,31 @@ def make_handler(gateway, tokens):
 if hasattr(socketserver, "UnixStreamServer"):  # not on Windows: the service is POSIX-only
     class UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True
+        request_queue_size = MAX_CONNECTIONS
+
+        def __init__(self, address, handler, *, max_connections=MAX_CONNECTIONS,
+                     read_timeout=REQUEST_READ_TIMEOUT):
+            if not 1 <= max_connections <= 64 or not 0 < read_timeout <= 60:
+                raise ValueError("invalid service limits")
+            self.slots = threading.BoundedSemaphore(max_connections)
+            self.read_timeout = read_timeout
+            super().__init__(address, handler)
+
+        def process_request(self, request, client_address):
+            if not self.slots.acquire(blocking=False):
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self.slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self.slots.release()
 
         def get_request(self):
             sock, _ = super().get_request()
@@ -140,7 +192,8 @@ else:
     UnixServer = None
 
 
-def serve(gateway, tokens, socket_path, group_mode=0o660):
+def serve(gateway, tokens, socket_path, group_mode=0o660, *,
+          max_connections=MAX_CONNECTIONS, read_timeout=REQUEST_READ_TIMEOUT):
     if UnixServer is None:
         raise RuntimeError("the tools service needs Unix domain sockets (Linux/macOS)")
     path = Path(socket_path)
@@ -150,7 +203,8 @@ def serve(gateway, tokens, socket_path, group_mode=0o660):
         path.unlink()
     old = os.umask(0o117)
     try:
-        server = UnixServer(str(path), make_handler(gateway, tokens))
+        server = UnixServer(str(path), make_handler(gateway, tokens),
+                            max_connections=max_connections, read_timeout=read_timeout)
     finally:
         os.umask(old)
     os.chmod(path, group_mode)
