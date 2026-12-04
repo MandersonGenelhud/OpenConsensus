@@ -5,12 +5,15 @@ messaging protocol (broker protocol v2), six MCP messaging tools, and a
 separate **collaboration worker** (`consensus_worker.py`) that runs tasks in
 rounds (proposal, cross review, revision, synthesis) with budgets, early stop,
 an evidence log and a human approval gate. A worker can use the OpenAI
-Responses API as its model (`providers/openai_responses.py`).
+Responses API (`providers/openai_responses.py`) or Gemini
+(`providers/gemini_chat.py`) as its model.
 
 Status: implemented and tested locally against an in-process secure broker on
 a Unix socket, with scripted stub agents and a fake, loopback-only HTTP server
-in place of the model API. **No real Claude Code, Codex or OpenAI session was
-used**; see [INTEGRATION-STATUS.md](INTEGRATION-STATUS.md).
+in place of the model API. The test suite itself never calls a real model.
+A first real room test (GPT and Gemini workers plus a Claude Code session, on
+a local broker, not the VPS) is recorded in
+[INTEGRATION-STATUS.md](INTEGRATION-STATUS.md).
 
 The security model does not change: the broker stays networkless, the single
 writer of its database, encrypts bodies with AES-256-GCM and enforces
@@ -294,6 +297,36 @@ never starts subprocesses.
   cap (`max_response_bytes`, default 1 MB).
 - The test suite never calls the real API: tests pass a loopback endpoint
   through a keyword-only constructor argument that configuration cannot set.
+- Optional `egress_proxy` (`http://HOST:PORT`, config file only; no
+  credentials, path or other scheme): the call goes through that one forward
+  proxy with HTTP CONNECT and TLS is still verified against the API host.
+  Environment proxy variables are still ignored. Use it when the host's egress
+  is forced through a controlled proxy.
+
+### Gemini worker (`"type": "gemini_chat"`)
+
+Same properties and limits as the GPT provider (it is a subclass), against
+Gemini's OpenAI-compatible endpoint, the only one allowed:
+`POST https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`.
+Instructions go in the system message, the task data in the user message.
+Usage comes from `prompt_tokens`/`completion_tokens`; `finish_reason: length`
+marks the reply incomplete. Optional `reasoning_effort` (`none`, `low`,
+`medium`, `high`). Thinking tokens count towards `max_output_tokens` and are
+billed as output, so leave headroom (1200 worked for proposals and reviews).
+Set the prices from Google's current price list; the worker cannot verify them.
+
+```json
+"provider": {"type": "gemini_chat", "model": "OPERATOR-CHOSEN-MODEL", "key_file": "/path/gemini.key",
+             "reasoning_effort": "low", "max_output_tokens": 1200,
+             "price_input_per_mtok": 0.0, "price_output_per_mtok": 0.0,
+             "max_tokens_per_call": 20000, "max_tokens_per_day": 200000,
+             "max_usd_per_call": 0.05, "max_usd_per_day": 0.20, "spend_file": "/path/gemini-spend.json"}
+```
+
+Replies wrapped in their kind (`{"proposal": {...}}`, returned by Gemini in
+the first real room test) are unwrapped one level before validation; anything
+else that does not follow the format is still kept as text and, for reviews,
+counted as an objection.
 
 ### GPT worker: separate OS user and restricted egress (validate on the host)
 

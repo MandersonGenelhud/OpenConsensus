@@ -146,3 +146,74 @@ class ProviderTests(ProviderFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def gemini_ok(text, prompt_tokens=90, completion_tokens=30, finish="stop"):
+    return 200, {"id": "chat_test", "object": "chat.completion", "choices": [
+        {"index": 0, "finish_reason": finish, "message": {"role": "assistant", "content": text}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                  "total_tokens": prompt_tokens + completion_tokens}}, {}
+
+class GeminiProviderTests(ProviderFixture):
+    def gemini(self, **over):
+        from providers.gemini_chat import GeminiChatProvider
+        cfg = self.config(type="gemini_chat", **over)
+        return GeminiChatProvider(cfg, sleep=self.sleeps.append, _test_endpoint=self.fake.endpoint)
+
+    def test_request_shape_and_usage(self):
+        from providers.gemini_chat import API_PATH as GEMINI_PATH
+        self.replies.append(gemini_ok('{"verdict":"agree"}'))
+        p = self.gemini(reasoning_effort="low")
+        out = p.complete("RULES", "TASK DATA")
+        path, headers, payload = self.fake.requests[0]
+        self.assertEqual(path, GEMINI_PATH)
+        self.assertEqual(headers["Authorization"], "Bearer " + self.key)
+        self.assertEqual(payload, {"model": "operator-chosen-model", "max_tokens": 200, "reasoning_effort": "low",
+                                   "messages": [{"role": "system", "content": "RULES"},
+                                                {"role": "user", "content": "TASK DATA"}]})
+        self.assertEqual((out["text"], out["input_tokens"], out["output_tokens"]), ('{"verdict":"agree"}', 90, 30))
+        self.assertFalse(out["estimated"] or out["incomplete"])
+        self.assertAlmostEqual(p.spend()["usd"], 90 * 2.0 / 1e6 + 30 * 8.0 / 1e6)
+        self.assertIn("redacted", repr(p))
+        self.assertNotIn(self.key, repr(p))
+
+    def test_truncated_and_empty_replies(self):
+        self.replies.append(gemini_ok("partial", finish="length"))
+        self.assertTrue(self.gemini().complete("i", "x")["incomplete"])
+        for body in ({"choices": []}, {"choices": [{"message": {"content": "  "}}]}, {"choices": "x"}):
+            self.replies.append((200, body, {}))
+            with self.subTest(body=body), self.assertRaises(ProviderError):
+                self.gemini().complete("i", "x")
+
+    def test_config(self):
+        for over in ({"reasoning_effort": "max"}, {"url": "https://example.com/v1/chat/completions"},
+                     {"url": "https://api.openai.com/v1/responses"}):
+            with self.subTest(over=over), self.assertRaises(ValueError):
+                self.gemini(**over)
+        with self.assertRaises(BudgetExceeded):
+            self.gemini(max_tokens_per_call=10).complete("i", "x" * 300)
+        self.assertEqual(self.fake.requests, [])
+
+class EgressProxyTests(ProviderFixture):
+    def test_parse(self):
+        from providers.openai_responses import parse_egress_proxy
+        self.assertEqual(parse_egress_proxy("http://127.0.0.1:3128"), ("127.0.0.1", 3128))
+        self.assertEqual(parse_egress_proxy("http://proxy.internal:8080/"), ("proxy.internal", 8080))
+        for bad in ("https://127.0.0.1:3128", "http://user:pw@127.0.0.1:3128", "http://127.0.0.1",
+                    "http://127.0.0.1:3128/path", "http://127.0.0.1:3128?x=1", "socks5://127.0.0.1:1080",
+                    "http://127.0.0.1:99999", "", 3128):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_egress_proxy(bad)
+
+    def test_tunnel_targets_the_api_host_and_env_is_ignored(self):
+        os.environ["HTTPS_PROXY"] = "http://10.9.9.9:1"
+        self.addCleanup(os.environ.pop, "HTTPS_PROXY", None)
+        p = ResponsesProvider(self.config(egress_proxy="http://127.0.0.1:3128"))
+        conn = p._connection(5)
+        self.assertEqual((conn.host, conn.port), ("127.0.0.1", 3128))
+        self.assertEqual((conn._tunnel_host, conn._tunnel_port), ("api.openai.com", 443))
+        direct = ResponsesProvider(self.config())._connection(5)
+        self.assertEqual((direct.host, direct.port, direct._tunnel_host), ("api.openai.com", 443, None))
+        from providers.gemini_chat import GeminiChatProvider
+        g = GeminiChatProvider(self.config(type="gemini_chat", egress_proxy="http://127.0.0.1:3128"))._connection(5)
+        self.assertEqual(g._tunnel_host, "generativelanguage.googleapis.com")

@@ -216,6 +216,10 @@ def build_input(kind, task, round_no, data):
         {"task": {"goal": task["goal"], "acceptance": task.get("acceptance", [])}, **data},
         ensure_ascii=False, separators=(",", ":")))
 
+REPLY_KEYS = {"proposal": ("summary", "proposal", "evidence", "uncertainty"),
+              "review": ("verdict", "objections", "evidence", "uncertainty"),
+              "synthesis": ("summary", "decision", "open_objections")}
+
 def parse_reply(kind, text):
     """Provider output -> validated structured reply. Anything unparseable is
     kept (clipped) and, for reviews, counted as an objection: a format error can
@@ -229,6 +233,11 @@ def parse_reply(kind, text):
             data = None
     if not isinstance(data, dict):
         data = {}
+    # Some models wrap the object in its kind: {"proposal": {"summary": ..., "proposal": ...}}
+    # (seen with Gemini in the first real room test). Unwrap one level; outer keys only fill gaps.
+    inner = data.get(kind)
+    if isinstance(inner, dict) and set(inner) & set(REPLY_KEYS[kind]):
+        data = dict({k: v for k, v in data.items() if k != kind}, **inner)
     def s(key, limit, default=""):
         v = data.get(key, default)
         return v[:limit] if isinstance(v, str) else default
@@ -423,10 +432,10 @@ def check_config(cfg):
     for cap in caps:
         ident(cap)
     provider = cfg.setdefault("provider", {"type": "none"})
-    if not isinstance(provider, dict) or provider.get("type") not in ("none", "openai_responses"):
+    if not isinstance(provider, dict) or provider.get("type") not in PROVIDER_TYPES:
         if isinstance(provider, dict) and provider.get("type") == "command":
             raise ConfigError("The command provider is not allowed in the worker (no subprocess execution)")
-        raise ConfigError("provider.type must be none or openai_responses")
+        raise ConfigError("provider.type must be one of: %s" % ", ".join(PROVIDER_TYPES))
     if "participant" in roles and provider["type"] == "none":
         raise ConfigError("The participant role needs a provider")
     def num(name, default, low, high):
@@ -453,9 +462,14 @@ def check_config(cfg):
         raise ConfigError("Set broker_socket or broker_port, not both")
     return cfg
 
+PROVIDER_TYPES = ("none", "openai_responses", "gemini_chat")
+
 def make_provider(spec):
     if spec["type"] == "none":
         return None
+    if spec["type"] == "gemini_chat":
+        from providers.gemini_chat import GeminiChatProvider
+        return GeminiChatProvider(spec)
     from providers.openai_responses import ResponsesProvider
     return ResponsesProvider(spec)
 

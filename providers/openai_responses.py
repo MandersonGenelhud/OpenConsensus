@@ -14,6 +14,10 @@ Security properties (see docs/COLLABORATION.md, "GPT worker"):
   can over-count but never under-count spending.
 - Retries on 429/5xx/connection errors with exponential backoff, bounded by a
   total deadline; response size cap.
+- An operator may route the call through one explicit forward proxy
+  (`egress_proxy`, http://HOST:PORT in the config file only, HTTP CONNECT,
+  TLS still verified end to end against the API host). Environment proxy
+  variables are still never read.
 - Tests inject a loopback endpoint through the keyword-only constructor
   argument `_test_endpoint`; configuration files cannot reach it.
 """
@@ -55,7 +59,16 @@ class _Secret:
 
 REQUIRED = {"type", "model", "max_output_tokens", "price_input_per_mtok", "price_output_per_mtok",
             "max_tokens_per_call", "max_tokens_per_day", "max_usd_per_call", "max_usd_per_day", "spend_file"}
-OPTIONAL = {"key_file", "key_env", "url", "timeout", "max_retries", "deadline", "max_response_bytes"}
+OPTIONAL = {"key_file", "key_env", "url", "timeout", "max_retries", "deadline", "max_response_bytes", "egress_proxy"}
+
+def parse_egress_proxy(value):
+    """http://HOST:PORT only: no credentials, path, query or other scheme.
+    Parsed with a regular expression (urllib is deliberately not imported)."""
+    m = re.fullmatch(r"http://([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})/?", value) \
+        if isinstance(value, str) and len(value) <= 300 else None
+    if not m or not 1 <= int(m.group(2)) <= 65535:
+        raise ValueError("Provider config: egress_proxy must be http://HOST:PORT")
+    return m.group(1), int(m.group(2))
 
 def _number(cfg, name, low, high, integer=False):
     value = cfg[name]
@@ -98,6 +111,8 @@ def _validate_key(key):
 
 class ResponsesProvider:
     kind = "openai_responses"
+    api_host, api_path = API_HOST, API_PATH
+    label = "ResponsesProvider"
 
     def __init__(self, config, *, environ=None, clock=time.time, sleep=time.sleep, _test_endpoint=None):
         if not isinstance(config, dict) or config.get("type") != self.kind:
@@ -106,8 +121,10 @@ class ResponsesProvider:
         unknown = set(config) - REQUIRED - OPTIONAL
         if missing or unknown:
             raise ValueError("Provider config: missing %s, unknown %s" % (sorted(missing), sorted(unknown)))
-        if config.get("url", API_URL) != API_URL:
-            raise ValueError("Provider config: only %s is allowed" % API_URL)
+        api_url = "https://" + self.api_host + self.api_path
+        if config.get("url", api_url) != api_url:
+            raise ValueError("Provider config: only %s is allowed" % api_url)
+        self._proxy = parse_egress_proxy(config["egress_proxy"]) if "egress_proxy" in config else None
         model = config["model"]
         if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,100}", model):
             raise ValueError("Provider config: model must be set (letters, digits, . _ : -)")
@@ -147,7 +164,7 @@ class ResponsesProvider:
         self._lock = threading.Lock()
 
     def __repr__(self):
-        return "ResponsesProvider(model=%r, key=<redacted>)" % self.model
+        return "%s(model=%r, key=<redacted>)" % (self.label, self.model)
 
     @property
     def name(self):
@@ -208,11 +225,9 @@ class ResponsesProvider:
             reserved = dict(spent, tokens=spent["tokens"] + est_tokens, usd=spent["usd"] + est_usd,
                             calls=spent["calls"] + 1)
             self._write_spend(reserved)  # reserve first: a crash over-counts, never under-counts
-            data = self._post({"model": self.model, "instructions": instructions, "input": input_text,
-                               "max_output_tokens": self.max_output_tokens, "store": False})
+            data = self._post(self._payload(instructions, input_text))
             text = self._output_text(data)
-            usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-            used_in, used_out = usage.get("input_tokens"), usage.get("output_tokens")
+            used_in, used_out = self._usage(data)
             estimated = not (type(used_in) is int and type(used_out) is int and used_in >= 0 and used_out >= 0)
             if estimated:
                 used_in, used_out = est_in, est_out
@@ -222,12 +237,31 @@ class ResponsesProvider:
             self._write_spend(actual)
         return {"text": text, "input_tokens": used_in, "output_tokens": used_out,
                 "usd": self.usd(used_in, used_out), "estimated": estimated,
-                "incomplete": data.get("status") == "incomplete"}
+                "incomplete": self._incomplete(data)}
+
+    # Request/response shape: overridden by providers for other APIs.
+    def _payload(self, instructions, input_text):
+        return {"model": self.model, "instructions": instructions, "input": input_text,
+                "max_output_tokens": self.max_output_tokens, "store": False}
+
+    @staticmethod
+    def _usage(data):
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        return usage.get("input_tokens"), usage.get("output_tokens")
+
+    @staticmethod
+    def _incomplete(data):
+        return data.get("status") == "incomplete"
 
     def _connection(self, timeout):
         if self._endpoint is not None:
             return http.client.HTTPConnection(self._endpoint[0], self._endpoint[1], timeout=timeout)
-        return http.client.HTTPSConnection(API_HOST, 443, timeout=timeout, context=ssl.create_default_context())
+        context = ssl.create_default_context()
+        if self._proxy is not None:
+            conn = http.client.HTTPSConnection(self._proxy[0], self._proxy[1], timeout=timeout, context=context)
+            conn.set_tunnel(self.api_host, 443)  # CONNECT; TLS and hostname check against the API host
+            return conn
+        return http.client.HTTPSConnection(self.api_host, 443, timeout=timeout, context=context)
 
     def _post(self, payload):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
@@ -240,7 +274,7 @@ class ResponsesProvider:
             status, retry_after, error = None, None, None
             conn = self._connection(min(self.timeout, remaining))
             try:
-                conn.request("POST", API_PATH, body, {
+                conn.request("POST", self.api_path, body, {
                     "Authorization": "Bearer " + self._key.reveal(), "Content-Type": "application/json",
                     "Accept": "application/json", "User-Agent": "OpenConsensus-worker"})
                 response = conn.getresponse()

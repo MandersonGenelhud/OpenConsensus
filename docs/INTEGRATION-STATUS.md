@@ -119,5 +119,43 @@ Measured locally (same broker, same data):
   proposal 11 400 vs summarized bundle 9 800 (−14%) for three ~1 900-character
   proposals; 79 600 vs 9 804 (−88%) when one proposal is 36 000 characters.
 
+## First real room test (04/12/2026, local container, not the VPS)
+
+One secure broker on a private Unix socket (no TCP port), one room, four
+identities: a coordinator without a model, a GPT worker (`openai_responses`),
+a Gemini worker (`gemini_chat`) and a real Claude Code session taking part
+through `BrokerClient` and writing its own proposals and reviews. These were
+real model calls with real replies, not stubs. Keys were injected by the
+session's egress proxy, reached through `egress_proxy`; no key was written to
+disk or seen by an agent.
+
+| | Task 1 (2 rounds) | Task 2 (1 round) |
+|---|---|---|
+| Result | `complete`, 17 broker messages, every assignee answered every phase | `complete`, 9 messages |
+| Cross review | each agent objected to concrete points of the others and revised in round 2 | one objection, carried to the synthesis |
+| Model calls | GPT 4, Gemini 4 | GPT 2, Gemini 2 |
+
+Total spend for both tasks: about USD 0.023 for GPT (prices from the provider
+config) and about USD 0.004 for Gemini (conservative placeholder price; the
+real price was not verified).
+
+What the test found and what changed:
+
+- Gemini wrapped its JSON reply in its kind (`{"proposal": {...}}`), so the
+  worker kept it as raw text. Fixed (one-level unwrap, regression test) and
+  re-checked with the real model in task 2.
+- Stopping workers during a long-poll made the broker write a reply, then a
+  500, into a closed socket (two tracebacks per worker; the broker kept
+  serving). Client disconnects are now recorded as `ClientGone` in the audit
+  log without a reply (regression test that fails on the old code).
+- Still open: the coordinator's task token/USD budget counts only its own
+  model calls. Remote participants' usage is limited by their own per-call and
+  per-day provider budgets, but it is not reported back, so `budget_used` shows
+  0 tokens when the coordinator has no model. A usage field in the envelopes
+  is needed to make the task budget cover the whole room.
+- Not covered: the real MCP tools from Claude Code/Codex clients (the Claude
+  session used `BrokerClient` directly), the SSH tunnel and Podman, and Amazon
+  Ergo (no Bedrock key).
+
 Do not deploy this candidate to a shared VPS until the "Still needs the host"
 column has been worked through and `deploy/verify-isolation.py` passes there.

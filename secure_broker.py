@@ -870,6 +870,10 @@ def handler(api,deadline=DEFAULTS["request_deadline"],audit=NO_AUDIT):
                     self.out(QuotaExceeded.status,{"error":QuotaExceeded.message})
                 else:
                     self.out(500,{"error":"Request failed"})
+            except (BrokenPipeError,ConnectionResetError):
+                # the client left (e.g. a worker stopped during a long-poll): nothing to answer
+                rec["error"]="ClientGone"
+                self.status=None
             except Exception as e:
                 rec["error"]=type(e).__name__
                 self.out(500,{"error":"Request failed"})

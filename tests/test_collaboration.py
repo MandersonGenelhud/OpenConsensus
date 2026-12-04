@@ -85,6 +85,15 @@ class EnvelopeTests(unittest.TestCase):
         self.assertEqual(parse_reply("review", '{"verdict":"agree","objections":["x"]}')["objections"], [])
         prop = parse_reply("proposal", "free text only")
         self.assertEqual((prop["summary"], prop["format_error"]), ("free text only", True))
+        wrapped = json.dumps({"proposal": {"summary": "sum", "proposal": "1. a 2. b 3. c", "evidence": ["x"]},
+                              "uncertainty": "outer"})  # shape returned by Gemini in the real room test
+        got = parse_reply("proposal", wrapped)
+        self.assertEqual((got["summary"], got["proposal"], got["evidence"], got["uncertainty"], got["format_error"]),
+                         ("sum", "1. a 2. b 3. c", ["x"], "outer", False))
+        wrapped_review = parse_reply("review", json.dumps({"review": {"verdict": "agree", "objections": []}}))
+        self.assertEqual(wrapped_review["verdict"], "agree")
+        not_a_wrapper = parse_reply("review", json.dumps({"review": {"note": "I agree"}}))
+        self.assertEqual(not_a_wrapper["verdict"], "object")
         long = parse_reply("proposal", json.dumps({"summary": "s" * 9000, "proposal": "p", "evidence": ["e"] * 20}))
         self.assertEqual((len(long["summary"]), len(long["evidence"])), (2000, 5))
 
@@ -459,7 +468,7 @@ class ImportSafetyTests(unittest.TestCase):
         forbidden_modules = {"subprocess", "urllib", "socket", "ctypes", "pty", "shutil"}
         forbidden_attrs = {"system", "popen", "execv", "execve", "execvp", "spawnv", "spawnl", "startfile", "fork"}
         forbidden_names = {"eval", "exec", "compile", "__import__"}
-        for rel in ("consensus_worker.py", "providers/openai_responses.py"):
+        for rel in ("consensus_worker.py", "providers/openai_responses.py", "providers/gemini_chat.py"):
             tree = ast.parse((self.ROOT / rel).read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):

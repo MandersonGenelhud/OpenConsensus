@@ -234,6 +234,26 @@ class ProtocolV2Tests(BrokerFixture):
         self.assertEqual(st["pending"], 1)
         self.assertEqual(self.post("/inbox", "bob", {"room": "one", "agent": "bob", "v": 2, "wait_seconds": 26})[0], 400)
 
+    @posix_only
+    def test_client_leaving_during_long_poll_is_quiet(self):
+        """Seen in the real room test: workers stopped mid long-poll made the broker
+        try to answer, then answer 500, into a closed socket (two tracebacks each)."""
+        import socket as socket_mod
+        errors = []
+        self.server.handle_error = lambda request, address: errors.append(address)
+        body = json.dumps({"room": "one", "agent": "bob", "v": 2, "wait_seconds": 2}).encode()
+        s = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        s.connect(self.sock)
+        s.sendall(b"POST /inbox HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.tokens["bob"].encode()
+                  + b"\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
+                  + b"\r\n\r\n" + body)
+        time.sleep(0.3)
+        s.setsockopt(socket_mod.SOL_SOCKET, socket_mod.SO_LINGER, b"\x01\x00\x00\x00\x00\x00\x00\x00")
+        s.close()  # reset while the broker is still waiting
+        time.sleep(2.5)
+        self.assertEqual(errors, [])
+        self.assertEqual(self.post("/status", "bob", {"room": "one", "agent": "bob"})[0], 200, "broker still serves")
+
     def test_duplicate_send_does_not_wake(self):
         data = {"room": "one", "sender": "alice", "recipient": "bob", "body": "d", "client_id": "k-2"}
         seq = self.post("/send", "alice", data)[1]["seq"]
